@@ -106,12 +106,10 @@ struct GpuTelemetry::Nvml {
     ClockFn clock            = nullptr;
 };
 
-namespace {
-
 // Loads the driver's NVML and starts a session. A host without the driver, or without permission
 // to talk to it, is a normal state for a CPU-only or containerized server: it returns nullptr and
 // names the reason once, at startup.
-std::shared_ptr<GpuTelemetry::Nvml> load_nvml(std::vector<std::string>& report) {
+std::shared_ptr<GpuTelemetry::Nvml> GpuTelemetry::load_nvml(std::vector<std::string>& report) {
     auto nvml = std::make_shared<GpuTelemetry::Nvml>();
 #if defined(_WIN32)
     void* library = GetModuleHandleW(L"nvml.dll");
@@ -167,11 +165,13 @@ std::shared_ptr<GpuTelemetry::Nvml> load_nvml(std::vector<std::string>& report) 
     return nvml;
 }
 
-} // namespace
-
 GpuTelemetry::GpuTelemetry(std::span<const int> devices) {
     nvml_ = load_nvml(report_);
-    if (nvml_ == nullptr) { return; }
+    if (nvml_ == nullptr) {
+        handles_.reserve(devices.size());
+        for (const int index : devices) { handles_.push_back(Handle{index, nullptr, {}}); }
+        return;
+    }
     resolve(devices);
 }
 
@@ -210,12 +210,7 @@ void GpuTelemetry::resolve(std::span<const int> devices) {
 
 std::vector<DeviceTelemetry> GpuTelemetry::sample() const {
     std::vector<DeviceTelemetry> samples;
-    samples.reserve(handles_.empty() ? 1 : handles_.size());
-    if (handles_.empty()) {
-        // No device was resolved: report the absence as empty rather than as an idle device.
-        samples.emplace_back();
-        return samples;
-    }
+    samples.reserve(handles_.size());
     for (const Handle& handle : handles_) {
         DeviceTelemetry sample;
         sample.index = handle.index;

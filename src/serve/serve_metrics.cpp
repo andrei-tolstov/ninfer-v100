@@ -31,7 +31,9 @@ void append_sample(std::string& out, const char* name, const std::string& labels
                    std::uint64_t value) {
     char text[32];
     std::snprintf(text, sizeof(text), "%llu", static_cast<unsigned long long>(value));
-    out.append(name).append("{").append(labels).append("} ").append(text).append("\n");
+    out.append(name);
+    if (!labels.empty()) { out.append("{").append(labels).append("}"); }
+    out.append(" ").append(text).append("\n");
 }
 
 // The context cache's Engine counters. Selections count admissions by the source they started
@@ -119,7 +121,9 @@ void append_gauge(std::string& out, const char* name, const std::string& labels,
     if (!value.has_value()) { return; }
     char text[64];
     std::snprintf(text, sizeof(text), "%.17g", *value);
-    out.append(name).append("{").append(labels).append("} ").append(text).append("\n");
+    out.append(name);
+    if (!labels.empty()) { out.append("{").append(labels).append("}"); }
+    out.append(" ").append(text).append("\n");
 }
 
 // The device and host readings, in the units each family name states. Device names stay out of the

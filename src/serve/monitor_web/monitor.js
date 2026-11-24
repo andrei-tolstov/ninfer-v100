@@ -695,12 +695,15 @@
       return {state: "offline"};
     }
     if (response.status === 401 || response.status === 403) return {state: "auth"};
-    if (!response.ok) return {state: "busy", status: response.status};
+    let body = null;
     try {
-      return {state: "ok", value: await response.json()};
+      body = await response.json();
     } catch (cause) {
-      return {state: "busy", status: response.status};
+      body = null;
     }
+    if (!response.ok) return {state: "busy", status: response.status, value: body};
+    if (body === null) return {state: "busy", status: response.status, value: null};
+    return {state: "ok", value: body};
   }
 
   let failures = 0;
@@ -711,12 +714,16 @@
   function stateOf(healthResult, statsResult) {
     if (statsResult.state === "auth" || healthResult.state === "auth") return "auth";
     if (failures >= REACH_LIMIT) return "offline";
+    const healthStatus = textAt(healthResult.value, "status") || textAt(lastHealth, "status");
+    if (healthStatus === "unavailable") return "unavailable";
     if (statsResult.state === "ok") {
-      const status = textAt(lastHealth, "status");
-      if (status === "unavailable") return "unavailable";
-      return status && status !== "ok" ? "loading" : "online";
+      return healthStatus && healthStatus !== "ok" ? "loading" : "online";
     }
-    if (statsResult.state === "busy") return statsResult.status === 503 ? "loading" : "degraded";
+    if (statsResult.state === "busy") {
+      return statsResult.status === 503 && textAt(statsResult.value, "error", "code") === "model_loading"
+        ? "loading"
+        : (statsResult.status === 503 && healthStatus !== "ok" ? "loading" : "degraded");
+    }
     return "stale";
   }
 

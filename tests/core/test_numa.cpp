@@ -706,6 +706,7 @@ void test_numa_pr1_regressions() {
 
         // N6: bind_pinned_shards counts out-of-range shard (`offset >= size_bytes`) as failure.
         char dummy_buf[4096]{};
+        const int valid_node = host_numa_topology().nodes.front().node_id;
         const std::array<HostNumaShard, 2> oob_shards{
             HostNumaShard{0, 4096, valid_node},
             HostNumaShard{4096, 4096, 1},

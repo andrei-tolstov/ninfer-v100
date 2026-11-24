@@ -20,6 +20,7 @@ body{margin:0;background:var(--bg);color:var(--text);
 .pill.down{background:#2d1215;color:var(--bad);border:1px solid #b62324}
 .keypill{display:flex;align-items:center;gap:8px;background:var(--panel2);
   border:1px solid var(--border);border-radius:8px;padding:6px 8px}
+.keypill[hidden]{display:none}
 .key-label{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.04em}
 .key-input{background:var(--bg);border:1px solid var(--border);border-radius:6px;
   color:var(--text);padding:5px 8px;font:13px ui-monospace,SFMono-Regular,Menlo,monospace;

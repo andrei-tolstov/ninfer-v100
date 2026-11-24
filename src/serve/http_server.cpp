@@ -1114,11 +1114,11 @@ void HttpServer::handle_stats(const httplib::Request& req, httplib::Response& re
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
 }
 
-// The pollers' own listener: one worker and no generation routes, so a dashboard or watchdog is
-// never queued behind the connections the request pool is serving. It applies the same readiness
-// and API-key rules as the main listener.
+// The pollers' own listener: a small dedicated pool and no generation routes, so keep-alive
+// dashboard connections, Prometheus scrapes and the watchdog never queue behind each other or the
+// generation request pool. It applies the same readiness and API-key rules as the main listener.
 void HttpServer::register_stats_routes() {
-    stats_server_.new_task_queue = [] { return new httplib::ThreadPool(1, 1, 64); };
+    stats_server_.new_task_queue = [] { return new httplib::ThreadPool(4, 16, 64); };
     stats_server_.set_socket_options(configure_http_server_socket);
     stats_server_.set_pre_routing_handler(
         [this](const httplib::Request& req, httplib::Response& res) {

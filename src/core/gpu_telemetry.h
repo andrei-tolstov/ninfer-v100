@@ -63,6 +63,7 @@ private:
         std::string name;
     };
 
+    static std::shared_ptr<Nvml> load_nvml(std::vector<std::string>& report);
     void resolve(std::span<const int> devices);
 
     std::shared_ptr<Nvml> nvml_;

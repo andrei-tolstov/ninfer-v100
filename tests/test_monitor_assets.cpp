@@ -63,8 +63,14 @@ int main() {
                               body.find("document.write") == std::string::npos &&
                               body.find("eval(") == std::string::npos,
                           "the monitor script writes markup instead of building nodes");
+        std::string without_svg_ns = body;
+        const std::string svg_ns   = "http://www.w3.org/2000/svg";
+        for (std::size_t pos = without_svg_ns.find(svg_ns); pos != std::string::npos;
+             pos             = without_svg_ns.find(svg_ns, pos)) {
+            without_svg_ns.erase(pos, svg_ns.size());
+        }
         failures += check(body.find("src=") == std::string::npos &&
-                              body.find("://") == std::string::npos,
+                              without_svg_ns.find("://") == std::string::npos,
                           "the monitor script loads something from outside the server");
         // The shapes are drawn by the page, so a build cannot carry a chart library in it.
         failures += check(body.find("<svg") == std::string::npos &&
