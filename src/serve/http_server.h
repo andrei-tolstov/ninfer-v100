@@ -10,6 +10,7 @@
 #include "serve/request_log.h"
 #include "serve/serve_metrics.h"
 #include "serve/serve_options.h"
+#include "serve/serve_telemetry.h"
 #include "serve/text_completion.h"
 
 #include <httplib.h>
@@ -31,8 +32,10 @@ void write_openai_error(httplib::Response& response, const ApiError& error);
 
 // Whether a request must carry the configured API key (none configured: never). Every API route
 // does, the MCP relay included: the WebUI sends this server's key as its own Authorization and the
-// MCP server's headers prefixed (mcp_proxy.h). /health, CORS preflights and the WebUI's pages do
-// not.
+// MCP server's headers prefixed (mcp_proxy.h). /health, CORS preflights, the WebUI's pages and the
+// monitor page with its files do not: the monitor page is a shell whose every number comes from
+// /stats and /metrics, and those still ask for the key. A deployment that must not reveal even that
+// a monitor exists runs it behind a proxy that answers /monitor itself.
 [[nodiscard]] bool requires_api_key(const std::string& api_key, bool webui_enabled,
                                     const httplib::Request& request);
 void write_anthropic_error(httplib::Response& response, const ApiError& error,
@@ -183,6 +186,12 @@ private:
     void handle_rerank(const httplib::Request& req, httplib::Response& res);
     void handle_props(const httplib::Request& req, httplib::Response& res) const;
     void handle_webui(const httplib::Request& req, httplib::Response& res) const;
+    // GET /monitor and GET /monitor/<file>: the page compiled into every build (src/serve/
+    // monitor_web), and the only client of the hardware, history and recent-request sections of
+    // /stats. Registered on the main listener and, when there is one, on the poller listener.
+    void handle_monitor(const httplib::Request& req, httplib::Response& res) const;
+    void handle_monitor_asset(const httplib::Request& req, httplib::Response& res) const;
+    void register_monitor_routes(httplib::Server& listener);
 
     // What the server reports about one loaded model, computed once per Engine instance: an
     // unload and a later load start a new one.
@@ -221,6 +230,12 @@ private:
     void record_request_failure(const RequestLogContext& context, const RequestFailure& failure);
     void record_response_failure(std::uint64_t request_id, const RequestFailure& failure);
     void record_throughput(const ThroughputReport& report);
+    // The monitor page's list of what the server did last: one entry per finished request, kept by
+    // the funnel that writes the JSONL record, so a page and a log line cannot disagree.
+    void record_recent_request(RecentRequest record);
+    // The Engine half of one telemetry tick: tokens per second as the difference between two of the
+    // sampler's own ticks. Only that thread calls it, so telemetry_rates_ needs no lock.
+    [[nodiscard]] EngineFacts engine_telemetry_facts();
     void run_stats_reporter();
     void stop_stats_reporter();
     void run_engine_watch();
@@ -245,6 +260,19 @@ private:
     mutable JsonlRequestLog request_jsonl_;
     ServeMetrics metrics_;
     std::unique_ptr<ConsoleStatsPanel> console_stats_;
+    // The monitor's data, kept by one background tick per second: hardware readings, the history
+    // window and the recent requests. /stats, /metrics and the page read the snapshot it publishes,
+    // so no request ever calls the driver or reads /proc, and the cost is the same whether or not
+    // anyone is watching.
+    std::unique_ptr<ServeTelemetry> telemetry_;
+    // The last tick's Engine counters per model, for the rates above. Written and read only by the
+    // sampler thread; a service that is reloaded replaces its entry by address.
+    struct RateSample {
+        const GenerationService* service = nullptr;
+        ninfer::RuntimeStats stats;
+        std::chrono::steady_clock::time_point time;
+    };
+    std::map<std::string, RateSample> telemetry_rates_;
     httplib::Server server_;
     // Present only with --stats-port.
     httplib::Server stats_server_;

@@ -3,6 +3,7 @@
 
 #include "product/logging/logging.h"
 #include "serve/anthropic_messages.h"
+#include "serve/console_log.h"
 #include "serve/http_transport.h"
 #include "serve/mcp_proxy.h"
 #include "serve/openai_common.h"
@@ -29,6 +30,19 @@ constexpr std::string_view kCorsAllowedHeaders =
 
 // API routes keep their own 404s. Every other GET path belongs to the WebUI, whose client-side
 // router owns paths the server has no file for.
+// The monitor page and its files. The name has to be one the build compiled in (webui.h), so this
+// is only the shape that says which handler answers; there is no file below it to resolve.
+bool is_monitor_path(std::string_view path) {
+    return path == "/monitor" || (path.size() > 9 && path.starts_with("/monitor/"));
+}
+
+// When a request finished, in seconds since the epoch: the page turns this into an age against the
+// server's own clock, which is the clock that produced it.
+double unix_seconds_now() {
+    return std::chrono::duration<double>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
 bool is_api_path(std::string_view path) {
     return path == "/v1" || path.starts_with("/v1/") || path == "/health" || path == "/metrics" ||
            path == "/stats" || path == "/slots" || path == "/props" || path == "/models" ||
@@ -208,8 +222,9 @@ std::string response_request_id(const httplib::Response& response) {
 
 bool requires_api_key(const std::string& api_key, bool webui_enabled,
                       const httplib::Request& request) {
-    return !api_key.empty() && request.path != "/health" && request.method != "OPTIONS" &&
-           !(webui_enabled && request.method == "GET" && !is_api_path(request.path));
+    if (api_key.empty() || request.path == "/health" || request.method == "OPTIONS") { return false; }
+    if (request.method == "GET" && is_monitor_path(request.path)) { return false; }
+    return !(webui_enabled && request.method == "GET" && !is_api_path(request.path));
 }
 
 void write_openai_error(httplib::Response& response, const ApiError& error) {
@@ -305,6 +320,19 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
     if (options_.log_stats_panel && panel != nullptr && panel->enabled()) {
         console_stats_ = std::make_unique<ConsoleStatsPanel>(std::move(panel));
     }
+    // The monitor's sampler, on the devices this server was given (one GPU: device 0). It is built
+    // here rather than at attach so that a handler that runs before the model is loaded still finds
+    // a snapshot; its first tick starts with attach, when there is an Engine to ask.
+    std::vector<int> monitored_devices = options_.devices;
+    if (monitored_devices.empty()) { monitored_devices.push_back(0); }
+    telemetry_ = std::make_unique<ServeTelemetry>(monitored_devices, [this] {
+        return engine_telemetry_facts();
+    });
+    // A device the driver refuses is a fact worth printing once at startup: every number the page
+    // leaves blank afterwards would otherwise look like an idle card.
+    for (const std::string& line : telemetry_->device_report()) {
+        write_console_log(ConsoleLogLevel::Warning, line);
+    }
     // cpp-httplib is thread-per-connection: a worker is held for a connection's whole
     // life, including the idle keep-alive window between requests. Sizing the pool to the
     // request-lifetime capacity alone lets idle pooled connections occupy every worker, at
@@ -372,6 +400,29 @@ void HttpServer::record_request_done(const RequestLogContext& context,
     metrics_.record_done(outcome);
     operational_log_.request_done(context, outcome);
     if (console_stats_) { console_stats_->request_done(outcome); }
+    RecentRequest record;
+    record.request_id            = context.id;
+    record.protocol              = context.protocol;
+    record.model                 = context.model;
+    record.outcome               = "done";
+    record.finish                = finish_reason_token(outcome.finish_reason);
+    record.prompt_tokens         = static_cast<std::uint64_t>(outcome.prompt_tokens);
+    record.completion_tokens     = static_cast<std::uint64_t>(outcome.completion_tokens);
+    // Timings the Engine did not measure stay absent rather than becoming a zero the panel would
+    // plot as a fast request.
+    if (outcome.metrics.ttft_seconds > 0.0) {
+        record.first_token_milliseconds = outcome.metrics.ttft_seconds * 1000.0;
+    }
+    if (outcome.metrics.total_seconds > 0.0) {
+        record.total_milliseconds = outcome.metrics.total_seconds * 1000.0;
+        record.completion_tokens_per_second =
+            static_cast<double>(outcome.completion_tokens) / outcome.metrics.total_seconds;
+    }
+    record.prefix_cache_hit_tokens = outcome.metrics.prefix_cache_hit_tokens;
+    record.draft_tokens            = outcome.metrics.speculative_draft_tokens;
+    record.draft_accepted_tokens   = outcome.metrics.speculative_accepted_tokens;
+    record.finished_at             = unix_seconds_now();
+    record_recent_request(std::move(record));
 }
 
 void HttpServer::record_request_failure(const RequestLogContext& context,
@@ -380,6 +431,16 @@ void HttpServer::record_request_failure(const RequestLogContext& context,
     metrics_.record_failure();
     operational_log_.request_failure(context, failure);
     if (console_stats_) { console_stats_->request_failure(failure); }
+    RecentRequest record;
+    record.request_id = context.id;
+    record.protocol   = context.protocol;
+    record.model      = context.model;
+    record.outcome    = "failed";
+    // The protocol error type, not the message: what the client was told stays in the JSONL record,
+    // and nothing a caller typed reaches a metric or the page.
+    record.finish      = failure.error_type.empty() ? "error" : failure.error_type;
+    record.finished_at = unix_seconds_now();
+    record_recent_request(std::move(record));
 }
 
 void HttpServer::record_response_failure(std::uint64_t request_id, const RequestFailure& failure) {
@@ -389,6 +450,49 @@ void HttpServer::record_response_failure(std::uint64_t request_id, const Request
 void HttpServer::record_throughput(const ThroughputReport& report) {
     request_jsonl_.write_throughput(report);
     operational_log_.throughput(report);
+}
+
+void HttpServer::record_recent_request(RecentRequest record) {
+    telemetry_->record_request(std::move(record));
+}
+
+EngineFacts HttpServer::engine_telemetry_facts() {
+    EngineFacts facts;
+    if (registry_ == nullptr) { return facts; }
+    // Differences between two of the sampler's own ticks, per service, summed into one number the
+    // page can plot. A router's figures therefore describe all its models together, which is what a
+    // machine-level panel asks for; /stats gives the same totals per model.
+    const auto now = std::chrono::steady_clock::now();
+    double decode_tokens  = 0.0;
+    double prefill_tokens = 0.0;
+    double interval       = 0.0;
+    std::uint64_t waiting = 0;
+    registry_->for_each_service([&](const std::string& id, GenerationService& service) {
+        const ninfer::RuntimeStats current = service.runtime_stats();
+        waiting += current.waiting_requests;
+        const auto found = telemetry_rates_.find(id);
+        if (found == telemetry_rates_.end() || found->second.service != &service) {
+            // First tick for this service, or a reload of the same name: no rate until there is a
+            // previous tick of this same Engine to compare with.
+            telemetry_rates_[id] = RateSample{&service, current, now};
+            return;
+        }
+        const double seconds = std::chrono::duration<double>(now - found->second.time).count();
+        if (seconds > 0.0) {
+            decode_tokens  += static_cast<double>(current.committed_decode_tokens -
+                                                 found->second.stats.committed_decode_tokens);
+            prefill_tokens += static_cast<double>(current.computed_prefill_tokens -
+                                                 found->second.stats.computed_prefill_tokens);
+            interval = std::max(interval, seconds);
+        }
+        found->second = RateSample{&service, current, now};
+    });
+    if (interval > 0.0) {
+        facts.decode_tokens_per_second  = decode_tokens / interval;
+        facts.prefill_tokens_per_second = prefill_tokens / interval;
+    }
+    facts.waiting_requests = waiting;
+    return facts;
 }
 
 void HttpServer::run_stats_reporter() {
@@ -738,6 +842,7 @@ void HttpServer::register_routes() {
         register_post(kMcpProxyPath, relay);
         register_delete(kMcpProxyPath, relay);
     }
+    register_monitor_routes(server_);
     // Registered last: httplib tries routes in order, so every API route above wins its path.
     if (webui_enabled()) {
         server_.Get(R"(/.*)", [this](const httplib::Request& req, httplib::Response& res) {
@@ -745,6 +850,34 @@ void HttpServer::register_routes() {
         });
     }
 }
+
+namespace {
+
+// Whether this client takes a precompressed copy.
+bool accepts_gzip(const httplib::Request& req) {
+    return req.get_header_value("Accept-Encoding").find("gzip") != std::string::npos;
+}
+
+// How a compiled-in static file is answered: revalidated by ETag rather than refetched, and the
+// gzip copy when the build has one and the client takes it. The WebUI and the monitor page share
+// these rules because they are the same kind of file.
+void write_static_asset(const httplib::Request& req, httplib::Response& res,
+                        const WebUiAsset& asset) {
+    res.set_header("Cache-Control", "no-cache");
+    res.set_header("ETag", std::string(asset.etag));
+    res.set_header("Vary", "Accept-Encoding");
+    if (!asset.encoding.empty()) {
+        res.set_header("Content-Encoding", std::string(asset.encoding));
+    }
+    if (req.get_header_value("If-None-Match") == asset.etag) {
+        res.status = 304;
+        return;
+    }
+    res.set_content(reinterpret_cast<const char*>(asset.bytes.data()), asset.bytes.size(),
+                    std::string(asset.content_type));
+}
+
+} // namespace
 
 bool HttpServer::webui_enabled() const noexcept {
     return options_.enable_webui && !webui_assets().empty();
@@ -755,7 +888,7 @@ void HttpServer::handle_webui(const httplib::Request& req, httplib::Response& re
         res.status = 404;
         return;
     }
-    const bool gzip         = req.get_header_value("Accept-Encoding").find("gzip") != std::string::npos;
+    const bool gzip         = accepts_gzip(req);
     const WebUiAsset* asset = req.path.size() > 1
                                   ? find_webui_asset(std::string_view(req.path).substr(1), gzip)
                                   : nullptr;
@@ -764,18 +897,41 @@ void HttpServer::handle_webui(const httplib::Request& req, httplib::Response& re
         res.status = 404;
         return;
     }
-    res.set_header("Cache-Control", "no-cache");
-    res.set_header("ETag", std::string(asset->etag));
-    res.set_header("Vary", "Accept-Encoding");
-    if (!asset->encoding.empty()) {
-        res.set_header("Content-Encoding", std::string(asset->encoding));
-    }
-    if (req.get_header_value("If-None-Match") == asset->etag) {
-        res.status = 304;
+    write_static_asset(req, res, *asset);
+}
+
+// GET /monitor. The page is compiled into every build, so a missing page means a tree without
+// src/serve/monitor_web -- a broken build, not a configuration the operator chose.
+void HttpServer::handle_monitor(const httplib::Request& req, httplib::Response& res) const {
+    const WebUiAsset* page = find_monitor_asset("monitor.html", accepts_gzip(req));
+    if (page == nullptr) {
+        res.status = 404;
         return;
     }
-    res.set_content(reinterpret_cast<const char*>(asset->bytes.data()), asset->bytes.size(),
-                    std::string(asset->content_type));
+    write_static_asset(req, res, *page);
+}
+
+// GET /monitor/<file>. The route's pattern is what keeps a slash and a dot-dot out of the name; the
+// name then has to be one that was compiled in, so there is no path here to resolve.
+void HttpServer::handle_monitor_asset(const httplib::Request& req,
+                                      httplib::Response& res) const {
+    const std::string name  = req.matches.size() > 1 ? std::string(req.matches[1]) : std::string();
+    const WebUiAsset* asset = find_monitor_asset(name, accepts_gzip(req));
+    if (asset == nullptr) {
+        res.status = 404;
+        return;
+    }
+    write_static_asset(req, res, *asset);
+}
+
+void HttpServer::register_monitor_routes(httplib::Server& listener) {
+    listener.Get("/monitor", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_monitor(req, res);
+    });
+    listener.Get(R"(/monitor/([A-Za-z0-9._-]+))",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     handle_monitor_asset(req, res);
+                 });
 }
 
 // llama.cpp-shaped slot listing: one entry per private context-cache catalog cell. A cell an
@@ -952,7 +1108,8 @@ void HttpServer::handle_stats(const httplib::Request& req, httplib::Response& re
         const ModelRegistry::Lease lease = lease_query_model(req);
         res.set_header("Cache-Control", "no-store");
         res.set_content(
-            make_stats_report(model_facts(lease).capacity, load_sample(lease.service())),
+            make_stats_report(model_facts(lease).capacity, load_sample(lease.service()),
+                              telemetry_->facts()),
             "application/json");
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
 }
@@ -978,6 +1135,9 @@ void HttpServer::register_stats_routes() {
     stats_server_.Get("/metrics", [this](const httplib::Request& req, httplib::Response& res) {
         handle_metrics(req, res);
     });
+    // The page on the poller's port too: a dashboard that scrapes /stats on a dedicated port can
+    // render from it without opening a connection to the port that serves generation.
+    register_monitor_routes(stats_server_);
 }
 
 void HttpServer::handle_health(httplib::Response& res) const {
@@ -1005,8 +1165,10 @@ void HttpServer::handle_metrics(const httplib::Request& req, httplib::Response& 
     try {
         const ModelRegistry::Lease lease = lease_query_model(req);
         res.set_header("Cache-Control", "no-store");
-        res.set_content(metrics_.render(model_facts(lease).capacity, load_sample(lease.service())),
-                        "text/plain; version=0.0.4; charset=utf-8");
+        res.set_content(
+            metrics_.render(model_facts(lease).capacity, load_sample(lease.service()),
+                            telemetry_->facts()),
+            "text/plain; version=0.0.4; charset=utf-8");
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
 }
 
@@ -1497,6 +1659,9 @@ void HttpServer::attach(ModelRegistry& registry) {
     // Release: everything above must be visible to a handler that observes ready_ as true. This is
     // the only write, and handlers acquire it in the pre-routing guard before touching registry_.
     ready_.store(true, std::memory_order_release);
+    // The monitor's clock starts with the model: the first tick reads the Engine and the driver once,
+    // so /stats already has one sample of every series before the first page arrives.
+    telemetry_->start();
 }
 
 // ENGINE WATCH. After an Engine-wide failure the Engine fails every queued request and refuses
@@ -1581,6 +1746,9 @@ bool HttpServer::listen() {
 void HttpServer::stop() {
     stats_server_.stop();
     server_.stop();
+    // Before the Engine goes away: the sampler's tick asks the services for their counters, so it
+    // stops first and its thread is joined here rather than during the registry's own teardown.
+    if (telemetry_) { telemetry_->stop(); }
     if (registry_ != nullptr) {
         registry_->for_each_service(
             [](const std::string&, GenerationService& service) { service.stop(); });

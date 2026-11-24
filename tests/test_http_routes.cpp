@@ -94,6 +94,67 @@ int main() {
         listener.join();
     }
 
+
+    // The monitor page is readable without a key while every number on it is not: the shell is
+    // static and carries no information about the model, while /stats and /metrics are what would
+    // leak it. A deployment that must not reveal that a monitor exists runs behind a proxy that
+    // answers /monitor itself.
+    const auto needs_key = [](const char* method, const char* path, bool webui) {
+        httplib::Request request;
+        request.method = method;
+        request.path   = path;
+        return ninfer::serve::requires_api_key("secret", webui, request);
+    };
+    failures += check(!needs_key("GET", "/monitor", false) &&
+                          !needs_key("GET", "/monitor/monitor.js", false) &&
+                          !needs_key("GET", "/monitor/monitor.css", true),
+                      "the monitor page was put behind the API key");
+    failures += check(needs_key("POST", "/monitor", true) &&
+                          needs_key("DELETE", "/monitor/monitor.js", true),
+                      "reading the monitor page is not the only request exempt from the key");
+    failures += check(needs_key("GET", "/stats", false) &&
+                          needs_key("GET", "/metrics", false) &&
+                          needs_key("GET", "/v1/models", true),
+                      "a source of the monitor's numbers stopped requiring the key");
+    failures += check(!needs_key("OPTIONS", "/v1/chat/completions", false),
+                      "a CORS preflight was authenticated");
+    // A path that only looks like a monitor path is not one: /monitoring is somebody else's route.
+    failures += check(needs_key("GET", "/monitoring", false),
+                      "a route next to the monitor inherited its exemption");
+
+    // The asset route names one path segment: anything with a separator in it never reaches a
+    // handler, so the handler is never asked to decide what a path means.
+    httplib::Server monitor_server;
+    monitor_server.Get("/monitor", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content("page", "text/html");
+    });
+    monitor_server.Get(R"(/monitor/([A-Za-z0-9._-]+))", [](const httplib::Request& req, httplib::Response& res) {
+        res.set_content(req.matches.size() > 1 ? req.matches[1].str() : "", "text/plain");
+    });
+    const int monitor_port = monitor_server.bind_to_any_port("127.0.0.1");
+    failures += check(monitor_port > 0, "monitor test server could not bind a loopback port");
+    if (monitor_port > 0) {
+        std::thread monitor_listener([&monitor_server] { monitor_server.listen_after_bind(); });
+        monitor_server.wait_until_ready();
+        httplib::Client monitor_client("127.0.0.1", monitor_port);
+        const auto monitor_get = [&monitor_client](const char* path) {
+            const httplib::Result result = monitor_client.Get(path);
+            return result ? result->status : -1;
+        };
+        const httplib::Result page = monitor_client.Get("/monitor");
+        const httplib::Result asset = monitor_client.Get("/monitor/monitor.js");
+        failures += check(page && page->status == 200 && page->body == "page",
+                          "the monitor page route does not answer");
+        failures += check(asset && asset->status == 200 && asset->body == "monitor.js",
+                          "a monitor asset route lost the name it was given");
+        failures += check(monitor_get("/monitor/a/b") == 404 &&
+                              monitor_get("/monitor/monitor.js/") == 404 &&
+                              monitor_get("/monitoring") == 404,
+                          "the asset route accepted more than one path segment");
+        monitor_server.stop();
+        monitor_listener.join();
+    }
+
     if (failures == 0) { std::cout << "http routes tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

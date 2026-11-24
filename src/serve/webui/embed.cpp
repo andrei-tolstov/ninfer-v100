@@ -1,6 +1,9 @@
-// Build-time generator for the WebUI files of ninfer-serve: `embed <out.cpp> <asset-dir>` writes one
-// translation unit that defines webui_assets() and find_webui_asset() over every file below the
-// directory. A file ending in .gz is served as its inner name with Content-Encoding: gzip.
+// Build-time generator for the static files compiled into ninfer-serve:
+// `embed <out.cpp> <asset-dir> [symbol-prefix] [entry-name]` writes one translation unit defining
+// <prefix>_assets() and find_<prefix>_asset() over every file below the directory, and refuses a
+// directory without <entry-name> (index.html by default, monitor.html for the monitor page). A file
+// ending in .gz is served as its inner name with Content-Encoding: gzip. The monitor page is always
+// compiled in; a WebUI only when the build names one, so the two never share a generated name.
 
 #include <algorithm>
 #include <cstdint>
@@ -62,11 +65,14 @@ std::string escaped(const std::string& text) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::fprintf(stderr, "usage: %s <out.cpp> <asset-dir>\n", argv[0]);
+    if (argc < 3 || argc > 5) {
+        std::fprintf(stderr, "usage: %s <out.cpp> <asset-dir> [symbol-prefix] [entry-name]\n",
+                     argv[0]);
         return 2;
     }
-    const fs::path root = argv[2];
+    const fs::path root   = argv[2];
+    const std::string prefix = argc >= 4 ? argv[3] : "webui";
+    const std::string entry_name = argc >= 5 ? argv[4] : "index.html";
     std::vector<Asset> assets;
     for (const auto& entry : fs::recursive_directory_iterator(root)) {
         if (!entry.is_regular_file()) { continue; }
@@ -88,10 +94,11 @@ int main(int argc, char** argv) {
     std::sort(assets.begin(), assets.end(), [](const Asset& a, const Asset& b) {
         return a.path != b.path ? a.path < b.path : a.encoding < b.encoding;
     });
-    const bool has_index = std::any_of(assets.begin(), assets.end(),
-                                       [](const Asset& a) { return a.path == "index.html"; });
-    if (!has_index) {
-        std::fprintf(stderr, "embed: %s has no index.html\n", root.string().c_str());
+    const bool has_entry =
+        std::any_of(assets.begin(), assets.end(),
+                    [&](const Asset& a) { return a.path == entry_name; });
+    if (!has_entry) {
+        std::fprintf(stderr, "embed: %s has no %s\n", root.string().c_str(), entry_name.c_str());
         return 1;
     }
 
@@ -121,9 +128,10 @@ int main(int argc, char** argv) {
                asset.encoding + "\", \"" + buffer + "\", {asset_" + std::to_string(i) + ", " +
                std::to_string(asset.bytes.size()) + "}},\n";
     }
-    out += "}};\n\n} // namespace\n\n"
-           "std::span<const WebUiAsset> webui_assets() noexcept { return kAssets; }\n\n"
-           "const WebUiAsset* find_webui_asset(std::string_view path, bool accepts_gzip) noexcept {\n"
+    out += "}};\n\n} // namespace\n\n";
+    out += "std::span<const WebUiAsset> " + prefix + "_assets() noexcept { return kAssets; }\n\n";
+    out += "const WebUiAsset* find_" + prefix +
+           "_asset(std::string_view path, bool accepts_gzip) noexcept {\n"
            "    const WebUiAsset* plain      = nullptr;\n"
            "    const WebUiAsset* compressed = nullptr;\n"
            "    for (const WebUiAsset& asset : kAssets) {\n"

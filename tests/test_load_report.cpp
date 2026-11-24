@@ -4,7 +4,9 @@
 
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -115,7 +117,8 @@ int main() {
     sample.stats.active_captures_completed        = 3;
     sample.stats.pressure_private_owners_demoted  = 2;
     sample.stats.pressure_private_owners_degraded = 2;
-    const Json stats = Json::parse(make_stats_report(capacity, sample));
+    const MonitorFacts unmonitored;
+    const Json stats = Json::parse(make_stats_report(capacity, sample, unmonitored));
     failures += check(stats.at("object") == "ninfer.stats" &&
                           stats.at("capacity") == report.at("capacity") &&
                           stats.at("requests").at("admitted") == 6 &&
@@ -147,7 +150,7 @@ int main() {
     rows.stall_seconds = 0.0001;
     rows.latency_histogram[3] = 3;
     rows.latency_histogram[5] = 1;
-    const auto ngram_stats = Json::parse(make_stats_report(capacity, ngram_sample));
+    const auto ngram_stats = Json::parse(make_stats_report(capacity, ngram_sample, unmonitored));
     failures += check(ngram_stats.contains("ngram_table"), "stats omitted observed n-gram reads");
     if (ngram_stats.contains("ngram_table")) {
         const auto& actual = ngram_stats.at("ngram_table");
@@ -163,7 +166,8 @@ int main() {
     sample.stats.queue[0]      = {.request_id = 41, .wait_seconds = 2.5};
     sample.stats.queue[1]      = {.request_id = 43, .wait_seconds = 0.5};
     sample.stats.queue_entries = 2;
-    const Json queued          = Json::parse(make_stats_report(capacity, sample)).at("queue");
+    const Json queued =
+        Json::parse(make_stats_report(capacity, sample, unmonitored)).at("queue");
     failures += check(queued.at("depth") == sample.stats.waiting_requests &&
                           queued.at("entries").size() == 2 &&
                           queued.at("entries")[0].at("request_id") == 41 &&
@@ -171,6 +175,99 @@ int main() {
                           queued.at("entries")[0].at("wait_seconds") == 2.5 &&
                           queued.at("entries")[1].at("position") == 2,
                       "the stats report did not list the waiting requests in order");
+
+
+    // The monitor's sections: what the last tick read from the devices and the host, the window the
+    // page plots, and the requests that finished last. A reading the driver did not give is null;
+    // a zero there would show a device at rest to whoever is looking for the one that stopped.
+    MonitorFacts monitor;
+    monitor.sample_age_seconds   = 0.4;
+    ninfer::DeviceTelemetry device;
+    device.index               = 0;
+    device.name                = "NVIDIA GeForce RTX 3090";
+    device.utilization_percent = 61.0;
+    device.memory_used_bytes   = 11000000000ULL;
+    device.memory_total_bytes  = 24998000000ULL;
+    device.temperature_celsius = 55.0;
+    device.power_watts         = 210.5;
+    ninfer::DeviceTelemetry silent;
+    silent.index = 1;
+    monitor.devices = {device, silent};
+    monitor.host.cpu_utilization_percent = 12.5;
+    monitor.host.memory_used_bytes       = 8ULL << 30;
+    monitor.host.memory_total_bytes      = 32ULL << 30;
+
+    MonitorHistory window;
+    window.t                       = {1000.0, 1001.0, 1002.0};
+    window.cpu_utilization_percent = {4.0, std::nullopt, 9.0};
+    window.queue_depth             = {0, 2, 2};
+    DeviceHistory device_window;
+    device_window.index                = 0;
+    device_window.utilization_percent  = {10.0, std::nullopt, 30.0};
+    window.gpu = {device_window};
+    monitor.history = window;
+
+    RecentRequest finished;
+    finished.request_id        = 7;
+    finished.protocol          = "openai_chat";
+    finished.model             = "qwen3.8-27b";
+    finished.outcome           = "done";
+    finished.finish            = "stop_token";
+    finished.prompt_tokens     = 120;
+    finished.completion_tokens = 40;
+    finished.first_token_milliseconds = 25.5;
+    finished.finished_at       = 1002.0;
+    monitor.recent = {finished};
+
+    const std::string monitored_text = make_stats_report(capacity, sample, monitor);
+    const Json monitored             = Json::parse(monitored_text);
+    failures += check(monitored.at("hardware").at("sample_age_seconds") == 0.4 &&
+                          monitored.at("hardware").at("gpu").size() == 2 &&
+                          monitored.at("hardware").at("gpu")[0].at("name") ==
+                              "NVIDIA GeForce RTX 3090" &&
+                          monitored.at("hardware").at("gpu")[0].at("power_watts") == 210.5 &&
+                          monitored.at("hardware").at("gpu")[0].at("memory_used_bytes") ==
+                              11000000000ULL,
+                      "the stats report lost the device readings");
+    failures += check(monitored.at("hardware").at("gpu")[1].at("index") == 1 &&
+                          monitored.at("hardware").at("gpu")[1].at("utilization_percent").is_null() &&
+                          monitored.at("hardware").at("gpu")[1].at("memory_used_bytes").is_null() &&
+                          monitored.at("hardware").at("gpu")[1].at("temperature_celsius").is_null(),
+                      "a device the driver does not answer for was reported as a zero");
+    failures += check(monitored.at("hardware").at("cpu").at("utilization_percent") == 12.5 &&
+                          monitored.at("hardware").at("ram").at("used_bytes") == (8ULL << 30) &&
+                          monitored.at("hardware").at("ram").at("total_bytes") == (32ULL << 30),
+                      "the stats report lost the host readings");
+    failures += check(monitored.at("history").at("interval_seconds") == 1.0 &&
+                          monitored.at("history").at("t").size() == 3 &&
+                          monitored.at("history").at("cpu_utilization_percent").size() == 3 &&
+                          monitored.at("history").at("cpu_utilization_percent")[1].is_null() &&
+                          monitored.at("history").at("queue_depth")[1] == 2,
+                      "the history window lost a sample or turned a gap into a zero");
+    failures += check(monitored.at("history").at("gpu").size() == 1 &&
+                          monitored.at("history").at("gpu")[0].at("index") == 0 &&
+                          monitored.at("history").at("gpu")[0].at("utilization_percent").size() == 3 &&
+                          monitored.at("history").at("gpu")[0].at("utilization_percent")[1].is_null() &&
+                          monitored.at("history").at("gpu")[0].at("utilization_percent")[2] == 30.0,
+                      "the per-device history series were not kept apart by index");
+    failures += check(monitored.at("requests").at("recent").size() == 1 &&
+                          monitored.at("requests").at("recent")[0].at("request_id") == 7 &&
+                          monitored.at("requests").at("recent")[0].at("outcome") == "done" &&
+                          monitored.at("requests").at("recent")[0].at("finish") == "stop_token" &&
+                          monitored.at("requests").at("recent")[0]
+                              .at("first_token_milliseconds") == 25.5,
+                      "the stats report lost the requests that finished last");
+    failures += check(
+        monitored.at("requests").at("recent")[0].at("total_milliseconds").is_null() &&
+        monitored.at("requests").at("recent")[0]
+            .at("completion_tokens_per_second").is_null(),
+        "a request with no measured total was given an invented rate");
+    // What a recent entry carries is fixed: the prompt and the response stay in the request log, so
+    // an entry that grew a field would put caller-supplied words where a metric is read.
+    failures += check(monitored.at("requests").at("recent")[0].size() == 14,
+                      "a recent-request entry grew past the fields the monitor reads");
+    failures += check(!Json::parse(make_load_report(capacity, sample)).contains("hardware"),
+                      "the load report grew the stats-only monitor sections");
 
     if (failures != 0) { std::cerr << failures << " load report check(s) failed\n"; }
     return failures == 0 ? 0 : 1;

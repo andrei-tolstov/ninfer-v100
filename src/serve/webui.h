@@ -1,7 +1,8 @@
 #pragma once
 
-// Static WebUI files compiled into ninfer-serve with -DNINFER_WEBUI_DIR. A build without it has none,
-// and the server then answers no WebUI route.
+// Static files compiled into ninfer-serve: the monitor page always, a WebUI only when the build names
+// one with -DNINFER_WEBUI_DIR. One generated translation unit per directory, so the two sets never
+// share a name; a build without a WebUI answers no WebUI route.
 
 #include <cstddef>
 #include <span>
@@ -22,5 +23,12 @@ struct WebUiAsset {
 // The file served for `path` (without its leading '/'). A precompressed copy is preferred when the
 // client accepts gzip, and is the fallback when it is the only copy.
 [[nodiscard]] const WebUiAsset* find_webui_asset(std::string_view path, bool accepts_gzip) noexcept;
+
+// The monitor page and its files, from src/serve/monitor_web, compiled into every build: the server
+// documents GET /monitor as how its state is read, so an option that could remove it would make that
+// sentence a lie. Same shape as the WebUI assets, with monitor.html as its entry.
+[[nodiscard]] std::span<const WebUiAsset> monitor_assets() noexcept;
+[[nodiscard]] const WebUiAsset* find_monitor_asset(std::string_view path,
+                                                   bool accepts_gzip) noexcept;
 
 } // namespace ninfer::serve

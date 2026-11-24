@@ -10,6 +10,11 @@
 
 namespace ninfer::serve {
 
+// Why generation stopped, as the machine-readable token the JSONL request record and GET /stats
+// write. The console panel words the same fact for a person to read (operational_log.cpp); the two
+// vocabularies are deliberately not the same function.
+[[nodiscard]] const char* finish_reason_token(ninfer::FinishReason reason) noexcept;
+
 struct RequestLogContext {
     std::uint64_t id = 0;
     std::string protocol;

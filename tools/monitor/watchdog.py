@@ -14,14 +14,22 @@ server that restarted by itself (its uptime went down) or is still loading (503)
 detector and gets the same grace. After --max-restarts restarts within --restart-window-seconds it
 stops restarting and only reports, since a wedge that keeps coming back needs a person.
 
-Stdlib only; one status line per poll on stdout.
+Thermal protection is opt-in: --sensor-command prints one Celsius value and is read every poll. A
+reading above --sensor-warn-c only warns; one above --sensor-critical-c held for --stop-after-s
+seconds SIGKILLs the PID in --stop-server-pid-file, and every poll after that until the reading
+cools, so hardware such as a power connector cools before the server draws power again. The PID
+file is the launcher's to write; the watchdog never looks a process up by name.
+
+Stdlib only; one status line per poll on stdout, plus a line whenever the sensor demands action.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -31,6 +39,8 @@ from dataclasses import dataclass, field
 
 OUTSTANDING = ("running", "prefilling", "decode_ready", "waiting", "materializing",
                "capture_pending", "terminal_pending")
+
+SENSOR_TIMEOUT_S = 15.0
 
 
 @dataclass
@@ -149,6 +159,86 @@ class Detector:
         return True
 
 
+def read_sensor(command: list[str]) -> float | None:
+    """The Celsius value the operator's command prints; a failed reading is never a stall."""
+    try:
+        out = subprocess.run(command, capture_output=True, text=True, timeout=SENSOR_TIMEOUT_S)
+        found = re.search(r"-?\d+(?:\.\d+)?", out.stdout)
+        return float(found.group(0)) if found else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def stop_server(pid_file: str) -> str:
+    """SIGKILLs the exact server PID the launcher wrote; a process is never looked up by name."""
+    try:
+        with open(pid_file) as handle:
+            pid = int(handle.read().strip())
+        os.kill(pid, signal.SIGKILL)
+        return f"SIGKILL sent to pid {pid}"
+    except (OSError, ValueError) as error:
+        return f"stop failed: {error}"
+
+
+@dataclass
+class Thermal:
+    """Sensor reading and the stop that protects the hardware behind it."""
+
+    label: str
+    warn_c: float
+    critical_c: float
+    pid_file: str | None
+    stop_after: float
+    command: list[str] | None = None
+    over_since: float | None = None
+    last_stop_outcome: str | None = None
+    warm_noted: bool = False
+
+    @property
+    def holding(self) -> bool:
+        """Stopped the server, and the reading has not cooled back to critical yet."""
+        return self.last_stop_outcome is not None
+
+    def observe(self, now: float) -> tuple[str, list[str]]:
+        """One reading: the fragment of this poll's status line, and the lines it forces."""
+        if self.command is None:
+            return "", []
+        temp = read_sensor(self.command)
+        if temp is None:
+            return f"{self.label}=?", []
+        note = f"{self.label}={temp:.1f}C"
+        if temp <= self.critical_c:
+            # Only a reading above critical runs the stop timer; cooling below it clears the guard.
+            self.over_since = None
+            self.last_stop_outcome = None
+            if temp <= self.warn_c:
+                self.warm_noted = False
+                return note, []
+            line = "" if self.warm_noted else (
+                f"WARM: {self.label} {temp:.1f}C above {self.warn_c:.0f}C; above "
+                f"{self.critical_c:.0f}C held for {self.stop_after:.0f}s stops the server")
+            self.warm_noted = True
+            return f"{note} warm", [line] if line else []
+        if self.over_since is None:
+            self.over_since = now
+            if self.pid_file:
+                line = (f"OVERHEAT: {self.label} {temp:.1f}C above {self.critical_c:.0f}C; the "
+                        f"server stops in {self.stop_after:.0f}s unless the reading cools")
+            else:
+                line = (f"OVERHEAT: {self.label} {temp:.1f}C above {self.critical_c:.0f}C; no "
+                        f"--stop-server-pid-file, so the server keeps running")
+            return f"{note} critical", [line]
+        if not self.pid_file or now - self.over_since < self.stop_after:
+            return f"{note} critical", []
+        # The signal is sent every poll while the reading stays high; only a new outcome repeats.
+        outcome = stop_server(self.pid_file)
+        if outcome == self.last_stop_outcome:
+            return f"{note} stopped", []
+        self.last_stop_outcome = outcome
+        return f"{note} stopped", [f"SENSOR STOP: {self.label} {temp:.1f}C > "
+                                   f"{self.critical_c:.0f}C - {outcome}"]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--stats-url", default="http://127.0.0.1:8080",
@@ -165,10 +255,26 @@ def main() -> int:
     parser.add_argument("--max-restarts", type=int, default=3)
     parser.add_argument("--restart-window-seconds", type=float, default=1800.0)
     parser.add_argument("--timeout", type=float, default=5.0, help="per-poll HTTP timeout")
+    parser.add_argument("--sensor-command", default=None,
+                        help="command that prints one temperature in Celsius, read every poll")
+    parser.add_argument("--sensor-label", default="Sensor", help="name of that reading in the log")
+    parser.add_argument("--sensor-warn-c", type=float, default=52.0,
+                        help="a reading above this only warns")
+    parser.add_argument("--sensor-critical-c", type=float, default=62.0,
+                        help="a reading above this for --stop-after-s stops the server")
+    parser.add_argument("--stop-server-pid-file", default=None,
+                        help="file holding the server's PID, written by the launcher: SIGKILL it "
+                             "while the sensor stays above critical, and every poll after until it "
+                             "cools; the watchdog never looks a process up by name")
+    parser.add_argument("--stop-after-s", type=float, default=60.0,
+                        help="how long above --sensor-critical-c before the server is stopped")
     args = parser.parse_args()
 
     api_key = os.environ.get(args.api_key_env) if args.api_key_env else None
     restart = shlex.split(args.restart_command)
+    sensor_command = shlex.split(args.sensor_command) if args.sensor_command else None
+    thermal = Thermal(args.sensor_label, args.sensor_warn_c, args.sensor_critical_c,
+                      args.stop_server_pid_file, args.stop_after_s, sensor_command)
     detector = Detector(args.stall_seconds, args.grace_seconds, args.max_restarts,
                         args.restart_window_seconds)
     detector.reset(time.monotonic())
@@ -178,10 +284,19 @@ def main() -> int:
         stalled = detector.stalled_for(now)
         state = "stopped" if detector.stopped else (
             "grace" if now < detector.grace_until else "watching")
+        reading, alerts = thermal.observe(now)
+        if reading:
+            seen += " " + reading
         print(f"{time.strftime('%H:%M:%S')} {seen} stalled={stalled:.0f}s {state} "
               f"restarts={len(detector.restarts)}", flush=True)
+        for alert in alerts:
+            print(alert, flush=True)
         if detector.restart_due(now):
-            if detector.record_restart(now):
+            if thermal.holding:
+                print(f"WEDGE: work outstanding and no engine progress for {stalled:.0f}s; the "
+                      f"restart waits for {args.sensor_label} to cool below "
+                      f"{args.sensor_critical_c:.0f}C", flush=True)
+            elif detector.record_restart(now):
                 print(f"WEDGE: work outstanding and no engine progress for {stalled:.0f}s; "
                       f"running the restart command", flush=True)
                 result = subprocess.run(restart, check=False)

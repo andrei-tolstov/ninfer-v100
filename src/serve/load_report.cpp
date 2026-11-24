@@ -31,6 +31,88 @@ namespace {
 
 using Json = nlohmann::json;
 
+// A reading the driver or the kernel did not answer for is null. Turning it into zero would tell a
+// dashboard the device was idle, which is a different fact and a worse one to act on.
+template <typename T>
+Json optional_json(const std::optional<T>& value) {
+    return value.has_value() ? Json(*value) : Json(nullptr);
+}
+
+template <typename T>
+Json optional_series(const std::vector<std::optional<T>>& series) {
+    Json out = Json::array();
+    for (const std::optional<T>& value : series) { out.push_back(optional_json(value)); }
+    return out;
+}
+
+Json hardware_report(const MonitorFacts& monitor) {
+    Json gpus = Json::array();
+    for (const ninfer::DeviceTelemetry& device : monitor.devices) {
+        gpus.push_back(Json{{"index", device.index},
+                             {"name", device.name},
+                             {"utilization_percent", optional_json(device.utilization_percent)},
+                             {"memory_used_bytes", optional_json(device.memory_used_bytes)},
+                             {"memory_total_bytes", optional_json(device.memory_total_bytes)},
+                             {"temperature_celsius", optional_json(device.temperature_celsius)},
+                             {"power_watts", optional_json(device.power_watts)},
+                             {"power_limit_watts", optional_json(device.power_limit_watts)},
+                             {"energy_joules", optional_json(device.energy_joules)},
+                             {"pcie_link_generation", optional_json(device.pcie_link_generation)},
+                             {"pcie_link_width", optional_json(device.pcie_link_width)},
+                             {"sm_clock_mhz", optional_json(device.sm_clock_mhz)}});
+    }
+    return Json{{"sample_age_seconds", monitor.sample_age_seconds},
+                {"gpu", std::move(gpus)},
+                {"cpu", Json{{"utilization_percent",
+                              optional_json(monitor.host.cpu_utilization_percent)}}},
+                {"ram", Json{{"used_bytes", optional_json(monitor.host.memory_used_bytes)},
+                              {"total_bytes", optional_json(monitor.host.memory_total_bytes)}}}};
+}
+
+// The window as parallel arrays, oldest sample first: the page draws them without aligning samples
+// by hand, and the time series says when each was taken.
+Json history_report(const MonitorHistory& history) {
+    Json gpus = Json::array();
+    for (const DeviceHistory& device : history.gpu) {
+        gpus.push_back(Json{{"index", device.index},
+                             {"utilization_percent", optional_series(device.utilization_percent)},
+                             {"temperature_celsius", optional_series(device.temperature_celsius)},
+                             {"power_watts", optional_series(device.power_watts)},
+                             {"memory_used_bytes", optional_series(device.memory_used_bytes)}});
+    }
+    return Json{{"interval_seconds", history.interval_seconds},
+                {"t", history.t},
+                {"cpu_utilization_percent", optional_series(history.cpu_utilization_percent)},
+                {"ram_used_bytes", optional_series(history.ram_used_bytes)},
+                {"decode_tokens_per_second", optional_series(history.decode_tokens_per_second)},
+                {"prefill_tokens_per_second", optional_series(history.prefill_tokens_per_second)},
+                {"first_token_milliseconds", optional_series(history.first_token_milliseconds)},
+                {"queue_depth", optional_series(history.queue_depth)},
+                {"gpu", std::move(gpus)}};
+}
+
+Json recent_requests_report(const std::vector<RecentRequest>& recent) {
+    Json entries = Json::array();
+    for (const RecentRequest& request : recent) {
+        entries.push_back(
+            Json{{"request_id", request.request_id},
+                 {"protocol", request.protocol},
+                 {"model", request.model},
+                 {"outcome", request.outcome},
+                 {"finish", request.finish},
+                 {"prompt_tokens", request.prompt_tokens},
+                 {"completion_tokens", request.completion_tokens},
+                 {"first_token_milliseconds", optional_json(request.first_token_milliseconds)},
+                 {"total_milliseconds", optional_json(request.total_milliseconds)},
+                 {"completion_tokens_per_second", optional_json(request.completion_tokens_per_second)},
+                 {"prefix_cache_hit_tokens", request.prefix_cache_hit_tokens},
+                 {"draft_tokens", request.draft_tokens},
+                 {"draft_accepted_tokens", request.draft_accepted_tokens},
+                 {"finished_at", request.finished_at}});
+    }
+    return entries;
+}
+
 Json load_report(const LoadCapacity& capacity, const LoadSample& sample) {
     const auto& stats = sample.stats;
     // kv_capacity is page_groups * page_tokens exactly (SequenceCapacityCurve::resolved_tokens).
@@ -82,7 +164,8 @@ std::string make_load_report(const LoadCapacity& capacity, const LoadSample& sam
     return load_report(capacity, sample).dump();
 }
 
-std::string make_stats_report(const LoadCapacity& capacity, const LoadSample& sample) {
+std::string make_stats_report(const LoadCapacity& capacity, const LoadSample& sample,
+                              const MonitorFacts& monitor) {
     Json report                         = load_report(capacity, sample);
     report["object"]                    = "ninfer.stats";
     report["requests"]["peak_admitted"] = sample.peak_admitted_requests;
@@ -113,6 +196,9 @@ std::string make_stats_report(const LoadCapacity& capacity, const LoadSample& sa
                                {"wait_seconds", stats.queue[i].wait_seconds}});
     }
     report["queue"] = Json{{"depth", stats.waiting_requests}, {"entries", std::move(entries)}};
+    report["hardware"]            = hardware_report(monitor);
+    report["history"]             = history_report(monitor.history);
+    report["requests"]["recent"]  = recent_requests_report(monitor.recent);
     return report.dump();
 }
 

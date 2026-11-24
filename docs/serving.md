@@ -445,6 +445,7 @@ up. A router instead unloads the failed model once its requests are gone and rep
 | `GET /v1/load` | serving capacity, current load, and monotonic token counters (see [Load](#load)) |
 | `GET /metrics` | Prometheus text with llama.cpp's `--metrics` series plus NInfer's (see [Metrics](#metrics)) |
 | `GET /stats` | the `/v1/load` snapshot plus the ingress peak and every Engine counter since startup (see [Stats](#stats)) |
+| `GET /monitor` | the monitor page, with its files at `/monitor/monitor.js` and `/monitor/monitor.css`; no API key, the readings it polls do (see [Monitor](#monitor)) |
 | `GET /slots` | per-cell occupancy of the private context cache (see [Slots](#slots)) |
 | `POST /slots/{id}?action=save\|restore\|erase` | save a retained session to a file, restore one, or evict one (see [Slots](#slots)) |
 | `GET /props` | llama.cpp-shaped server properties: default sampling, context, lanes, modalities (see [Props](#props)) |
@@ -638,6 +639,20 @@ its Engine `request_id`, `position` and `wait_seconds`, refreshed at least once 
 requests wait. It needs the API key like `/v1/load` and, like it, reads only published snapshots.
 Dashboards poll it, or the same route on `--stats-port`.
 
+Alongside them it carries what the machine itself reports, from the sampler described in
+[Monitor](#monitor): `hardware` with the age of the last tick (`sample_age_seconds`), one `gpu` entry
+per device of `--devices` in that order (`index`, `name`, `utilization_percent`, `memory_used_bytes`
+and `memory_total_bytes`, `temperature_celsius`, `power_watts` and `power_limit_watts`,
+`energy_joules`, `pcie_link_generation`, `pcie_link_width`, `sm_clock_mhz`) and `cpu` and `ram` for
+the host; `history` with the last 300 one-second samples as parallel arrays of the same length
+(`t` in seconds since the epoch, then `cpu_utilization_percent`, `ram_used_bytes`,
+`decode_tokens_per_second`, `prefill_tokens_per_second`, `first_token_milliseconds`, `queue_depth`
+and a per-device `gpu` list matched by `index`); and `requests.recent`, the last 24 finished requests
+newest first, with their protocol, model, outcome and finish reason, token counts, first-token and
+total milliseconds and finish time. A reading the driver or procfs did not give is `null`, never a
+zero, and no prompt or response text is in any of it -- that stays the
+[request log](#structured-request-log)'s job.
+
 ### Model suspend
 
 With `--model-suspend`, an idle server can give its device memory back to the GPU without exiting
@@ -788,7 +803,47 @@ they advance during a long request rather than at its completion, and their rati
 | `ninfer:context_transfer_seconds_total` | counter | time admissions waited for context-cache transfers |
 | `ninfer:context_historical_fork_hits_total` | counter | admissions that forked a historical checkpoint instead of the latest endpoint |
 | `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `host_kv_bytes` in use |
+| `ninfer:gpu_utilization_percent{gpu}` | gauge | device utilization at the last tick, in percent |
+| `ninfer:gpu_memory_used_bytes{gpu}`, `ninfer:gpu_memory_total_bytes{gpu}` | gauge | device memory, as the driver reports it |
+| `ninfer:gpu_temperature_celsius{gpu}` | gauge | device temperature |
+| `ninfer:gpu_power_watts{gpu}`, `ninfer:gpu_power_limit_watts{gpu}` | gauge | device power draw and its current limit |
+| `ninfer:gpu_energy_joules{gpu}` | counter | device energy since the driver first answered |
+| `ninfer:gpu_pcie_link_generation{gpu}`, `ninfer:gpu_pcie_link_width{gpu}` | gauge | the link the device negotiated |
+| `ninfer:gpu_sm_clock_megahertz{gpu}` | gauge | SM clock |
+| `ninfer:host_cpu_utilization_percent` | gauge | CPU utilization over the last two procfs reads |
+| `ninfer:host_memory_used_bytes`, `ninfer:host_memory_total_bytes` | gauge | host memory |
+| `ninfer:telemetry_sample_age_seconds` | gauge | how old the machine readings are; always present |
 
+`gpu` is the index of the device in `--devices`, the only label these series carry: device names are
+not a fixed set and stay in `/stats`. A reading the driver did not give is no sample at all rather
+than a zero, so a card that stopped answering is missing from the scrape;
+`ninfer:telemetry_sample_age_seconds` is what tells a stalled sampler apart from an idle machine
+(see [Monitor](#monitor)).
+
+### Monitor
+
+`GET /monitor` serves a monitoring page compiled into every `ninfer-serve` build, with its two files
+under `/monitor/`. It draws the same information as `/stats` and `/metrics` in a browser: the
+devices' utilization, memory, temperature, power and negotiated PCIe link, the host's CPU and memory,
+the Engine's token rates and queue depth, first-token time, and the requests that finished last. The
+page asks for the API key once and then polls those two routes like any other client, so it needs no
+key for itself and there is no option to turn it off; it is served on the main port and on
+`--stats-port`. A deployment that must not reveal even that a monitor exists runs behind a proxy that
+answers `/monitor` itself.
+
+The readings come from one sampler on its own thread, once a second: the device driver for the
+devices, procfs for the host, and the counters the Engine already publishes for the rates. The driver
+is loaded at run time, so the build needs no vendor development files, and a card it cannot ask about
+is named in the server's startup report rather than drawn as idle. Answering a poll never calls the
+driver, never reads procfs and never enters the Engine, so a server that is busy -- or wedged -- still
+answers the page that shows why. A reading that was not taken is missing (`null` in `/stats`, no
+sample in `/metrics`), never a zero. History holds the last 300 one-second samples, five minutes; the
+recent list holds the last 24 finished requests, with token counts and timings and no prompt or
+response text.
+
+```bash
+curl -H "Authorization: Bearer local-secret" http://127.0.0.1:8081/stats | jq .hardware
+```
 ### WebUI
 
 A build configured with `-DNINFER_WEBUI_DIR=<dir>` compiles the files of a built WebUI into
@@ -1884,8 +1939,8 @@ the catalog in place of the default hybrid prefix cache.
 ## Authentication and CORS
 
 Pass `--api-key VALUE` to require the same value as an OpenAI bearer token or Anthropic
-`x-api-key` header. `GET /health` and CORS preflight requests remain unauthenticated; `GET /v1/load`,
-`GET /stats` and `GET /metrics` require the key, on `--stats-port` too.
+`x-api-key` header. `GET /health`, CORS preflight requests, the WebUI's pages and the monitor page with its files
+`GET /stats` and `GET /metrics` require the key, on `--stats-port` too. The monitor page carries no
 
 ```bash
 curl http://127.0.0.1:8080/v1/models \
@@ -1908,7 +1963,7 @@ The table lists executable defaults. The startup example selects a long-context 
 |---|---|---:|
 | `--host H` | listen address | `127.0.0.1` |
 | `--port N` | listen port | `8080` |
-| `--stats-port N` | also serve `GET /health`, `/stats`, `/v1/load` and `/metrics` on port `N` of the same address, with one worker of their own, so a dashboard or watchdog is never queued behind the connections the request pool serves; the readiness and API-key rules are the main listener's | off |
+| `--stats-port N` | also serve `GET /health`, `/stats`, `/v1/load`, `/metrics` and `/monitor` on port `N` of the same address, with one worker of their own, so a dashboard or watchdog is never queued behind the connections the request pool serves; the readiness and API-key rules are the main listener's | off |
 | `--api-key KEY` | required bearer or `x-api-key` value | unset |
 | `--model-id ID` | override the public OpenAI model alias | artifact `identity.model_id` |
 | `--max-context N` | logical context ceiling of each sequence | `8192` |

@@ -75,7 +75,8 @@ OperationalSeverity failure_severity(RequestFailureClass classification) noexcep
     return OperationalSeverity::Error;
 }
 
-const char* finish_reason_name(ninfer::FinishReason reason) noexcept {
+// Wording for a person reading the console panel, not the JSONL token (finish_reason_token).
+const char* finish_reason_phrase(ninfer::FinishReason reason) noexcept {
     switch (reason) {
     case ninfer::FinishReason::None:
         return "none";
@@ -264,7 +265,7 @@ OperationalRecord render_request_done(const RequestLogContext& context,
     std::ostringstream out;
     out << "req#" << context.id << " done | " << protocol_name(context.protocol) << " | ";
     if (outcome.tool_calls.empty()) {
-        out << finish_reason_name(outcome.finish_reason);
+        out << finish_reason_phrase(outcome.finish_reason);
     } else {
         out << "tool calls " << product::format_pretty_count(outcome.tool_calls.size());
     }

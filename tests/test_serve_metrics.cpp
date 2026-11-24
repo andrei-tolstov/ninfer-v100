@@ -72,7 +72,30 @@ int main() {
     metrics.record_rejection();
     metrics.record_rejection();
 
-    const std::string body = metrics.render(capacity, sample);
+    // What the machine said at the last tick: two devices, one of which the driver answers about.',
+    MonitorFacts monitor;
+    monitor.sample_age_seconds   = 0.4;
+    ninfer::DeviceTelemetry live;
+    live.index               = 0;
+    live.name                = "NVIDIA GeForce RTX 3090";
+    live.utilization_percent = 61.0;
+    live.temperature_celsius = 55.0;
+    live.power_watts         = 210.5;
+    live.power_limit_watts   = 300.0;
+    live.energy_joules       = 1234567.0;
+    live.memory_used_bytes   = 11000000000ULL;
+    live.memory_total_bytes  = 24998000000ULL;
+    live.pcie_link_generation = 4;
+    live.pcie_link_width      = 16;
+    live.sm_clock_mhz         = 1700;
+    ninfer::DeviceTelemetry silent;
+    silent.index = 1;
+    monitor.devices = {live, silent};
+    monitor.host.cpu_utilization_percent = 12.5;
+    monitor.host.memory_used_bytes       = 8ULL << 30;
+    monitor.host.memory_total_bytes      = 32ULL << 30;
+
+    const std::string body = metrics.render(capacity, sample, monitor);
     const auto values      = samples(body);
     failures += check(body.find("# TYPE llamacpp:prompt_tokens_total counter") != std::string::npos &&
                           body.find("# TYPE llamacpp:requests_processing gauge") !=
@@ -124,12 +147,51 @@ int main() {
                           at("ninfer:cancelled_prefills_salvaged_total") == 1.0,
                       "abandoned and cancelled requests are counted");
 
-    const auto empty = samples(ServeMetrics{}.render(LoadCapacity{}, LoadSample{}));
+    failures += check(at("ninfer:gpu_utilization_percent{gpu=\"0\"}") == 61.0 &&
+                          at("ninfer:gpu_temperature_celsius{gpu=\"0\"}") == 55.0 &&
+                          at("ninfer:gpu_power_watts{gpu=\"0\"}") == 210.5 &&
+                          at("ninfer:gpu_memory_used_bytes{gpu=\"0\"}") ==
+                              11000000000.0 &&
+                          at("ninfer:gpu_sm_clock_megahertz{gpu=\"0\"}") == 1700.0,
+                      "device readings are exported with the device index as their only label");
+    // A device the driver gives nothing for gets no sample at all: a zero would tell an alert rule
+    // that the card is idle, which is the opposite of what an unreadable card means.
+    failures += check(values.count("ninfer:gpu_utilization_percent{gpu=\"1\"}") ==
+                          0 &&
+                          values.count("ninfer:gpu_temperature_celsius{gpu=\"1\"}") ==
+                          0,
+                      "a device without readings was exported as a zero");
+    failures += check(at("ninfer:host_cpu_utilization_percent") == 12.5 &&
+                          at("ninfer:host_memory_used_bytes") == 8589934592.0 &&
+                          at("ninfer:host_memory_total_bytes") == 34359738368.0,
+                      "host readings are exported without a label");
+    failures += check(at("ninfer:telemetry_sample_age_seconds") == 0.4,
+                      "the scrape has no reading of its own freshness");
+    failures += check(body.find("# TYPE ninfer:gpu_energy_joules counter") !=
+                          std::string::npos &&
+                          body.find("# TYPE ninfer:gpu_temperature_celsius gauge") !=
+                              std::string::npos &&
+                          body.find("# TYPE ninfer:host_memory_used_bytes gauge") !=
+                              std::string::npos,
+                      "the machine families do not carry their Prometheus type");
+    // Names move with the card and are not a fixed set: they belong on /stats, never in a label.
+    failures += check(body.find("RTX") == std::string::npos &&
+                          body.find("name=") == std::string::npos,
+                      "a device name reached a metric label");
+
+    const auto empty = samples(ServeMetrics{}.render(LoadCapacity{}, LoadSample{}, MonitorFacts{}));
     failures += check(empty.at("llamacpp:predicted_tokens_seconds") == 0.0 &&
                           empty.at("llamacpp:prompt_tokens_seconds") == 0.0 &&
                           empty.at("llamacpp:kv_cache_usage_ratio") == 0.0 &&
                           empty.at("ninfer:requests_total") == 0.0,
                       "an idle server reports zero rather than a division by zero");
+    // Nothing sampled: no machine sample is invented, while the age of the last one is still there
+    // so a stalled sampler is visible instead of looking like an idle machine.
+    failures += check(empty.count("ninfer:gpu_utilization_percent") == 0 &&
+                          empty.count("ninfer:host_cpu_utilization_percent") == 0,
+                      "an empty snapshot invented a machine reading");
+    failures += check(empty.count("ninfer:telemetry_sample_age_seconds") == 1,
+                      "an empty snapshot lost the freshness reading");
     if (failures != 0) { return 1; }
     std::cout << "serve metrics render llama.cpp-compatible Prometheus series\n";
     return 0;

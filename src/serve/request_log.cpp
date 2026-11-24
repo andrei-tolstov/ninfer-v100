@@ -78,23 +78,6 @@ std::string cuda_uuid_string(const cudaUUID_t& uuid) {
     return out.str();
 }
 
-const char* finish_reason_name(ninfer::FinishReason reason) {
-    switch (reason) {
-    case ninfer::FinishReason::None:
-        return "none";
-    case ninfer::FinishReason::OutputLimit:
-        return "output_limit";
-    case ninfer::FinishReason::ContextCapacity:
-        return "context_capacity";
-    case ninfer::FinishReason::StopToken:
-        return "stop_token";
-    case ninfer::FinishReason::StopString:
-        return "stop_string";
-    case ninfer::FinishReason::Cancelled:
-        return "cancelled";
-    }
-    return "unknown";
-}
 
 Json tool_call_parse_json(const ninfer::ToolCallParseDiagnostics& diagnostics) {
     return Json{{"marker_seen", diagnostics.marker_seen},
@@ -600,7 +583,7 @@ std::string format_request_done(const RequestLogContext& context,
 
     std::ostringstream out;
     out << "[req " << context.id << "] done finish="
-        << (outcome.tool_calls.empty() ? finish_reason_name(outcome.finish_reason) : "tool_calls");
+        << (outcome.tool_calls.empty() ? finish_reason_token(outcome.finish_reason) : "tool_calls");
     if (!outcome.tool_calls.empty()) { out << " tool_calls=" << outcome.tool_calls.size(); }
     out << " prompt=" << outcome.prompt_tokens << " gen=" << outcome.completion_tokens
         << " cache=" << metrics.prefix_cache_hit_tokens
@@ -944,7 +927,7 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
     Json record       = event_base(server_instance_id, timestamp, "request_done");
     record["request"] = request_json(context);
     record["result"] =
-        Json{{"finish_reason", finish_reason_name(outcome.finish_reason)},
+        Json{{"finish_reason", finish_reason_token(outcome.finish_reason)},
              {"prompt_tokens", outcome.prompt_tokens},
              {"completion_tokens", outcome.completion_tokens},
              {"computed_prefill_tokens",

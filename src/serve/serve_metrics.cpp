@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 
 namespace ninfer::serve {
@@ -110,6 +111,93 @@ void append_context_cache(std::string& out, const ninfer::RuntimeStats& stats) {
                   static_cast<std::uint64_t>(stats.host_kv_occupied_bytes));
 }
 
+
+// A labelled gauge the driver may not answer for. No sample is emitted at all: a zero there would
+// report an idle device to an alert rule, which is the opposite of what an unreadable device means.
+void append_gauge(std::string& out, const char* name, const std::string& labels,
+                  const std::optional<double>& value) {
+    if (!value.has_value()) { return; }
+    char text[64];
+    std::snprintf(text, sizeof(text), "%.17g", *value);
+    out.append(name).append("{").append(labels).append("} ").append(text).append("\n");
+}
+
+// The device and host readings, in the units each family name states. Device names stay out of the
+// label sets: a name is a string that changes with the card, and a label set has to stay small and
+// stable for anyone aggregating across servers. The name is on /stats, where it is only read.
+void append_hardware(std::string& out, const MonitorFacts& monitor) {
+    append_family(out, "ninfer:gpu_utilization_percent", "gauge",
+                  "What the device reported as its own utilization, percent.");
+    append_family(out, "ninfer:gpu_memory_used_bytes", "gauge",
+                  "Device memory the driver has committed, including to other processes.");
+    append_family(out, "ninfer:gpu_memory_total_bytes", "gauge",
+                  "Device memory the driver reports for that device.");
+    append_family(out, "ninfer:gpu_temperature_celsius", "gauge",
+                  "The device sensor reading, Celsius.");
+    append_family(out, "ninfer:gpu_power_watts", "gauge", "What the device is drawing, watts.");
+    append_family(out, "ninfer:gpu_power_limit_watts", "gauge",
+                  "The power limit the device is running under, watts.");
+    append_family(out, "ninfer:gpu_energy_joules", "counter",
+                  "Board energy since the driver loaded, joules.");
+    append_family(out, "ninfer:gpu_pcie_link_generation", "gauge",
+                  "The PCIe link generation the device is trained to.");
+    append_family(out, "ninfer:gpu_pcie_link_width", "gauge",
+                  "The PCIe link width the device is trained to, in lanes.");
+    append_family(out, "ninfer:gpu_sm_clock_megahertz", "gauge",
+                  "The current SM clock as the device reports it.");
+    for (const ninfer::DeviceTelemetry& device : monitor.devices) {
+        const std::string quote  = "\"";
+        const std::string labels = "gpu=" + quote + std::to_string(device.index) + quote;
+        append_gauge(out, "ninfer:gpu_utilization_percent", labels, device.utilization_percent);
+        append_gauge(out, "ninfer:gpu_temperature_celsius", labels, device.temperature_celsius);
+        append_gauge(out, "ninfer:gpu_power_watts", labels, device.power_watts);
+        append_gauge(out, "ninfer:gpu_power_limit_watts", labels, device.power_limit_watts);
+        append_gauge(out, "ninfer:gpu_energy_joules", labels, device.energy_joules);
+        append_gauge(out, "ninfer:gpu_memory_used_bytes", labels,
+                     device.memory_used_bytes.has_value()
+                         ? std::optional<double>(static_cast<double>(*device.memory_used_bytes))
+                         : std::nullopt);
+        append_gauge(out, "ninfer:gpu_memory_total_bytes", labels,
+                     device.memory_total_bytes.has_value()
+                         ? std::optional<double>(static_cast<double>(*device.memory_total_bytes))
+                         : std::nullopt);
+        append_gauge(out, "ninfer:gpu_pcie_link_generation", labels,
+                     device.pcie_link_generation.has_value()
+                         ? std::optional<double>(static_cast<double>(*device.pcie_link_generation))
+                         : std::nullopt);
+        append_gauge(out, "ninfer:gpu_pcie_link_width", labels,
+                     device.pcie_link_width.has_value()
+                         ? std::optional<double>(static_cast<double>(*device.pcie_link_width))
+                         : std::nullopt);
+        append_gauge(out, "ninfer:gpu_sm_clock_megahertz", labels,
+                     device.sm_clock_mhz.has_value()
+                         ? std::optional<double>(static_cast<double>(*device.sm_clock_mhz))
+                         : std::nullopt);
+    }
+
+    append_family(out, "ninfer:host_cpu_utilization_percent", "gauge",
+                  "How busy this machine\'s CPUs were over the last sampling interval, percent.");
+    append_family(out, "ninfer:host_memory_used_bytes", "gauge",
+                  "This machine's memory in use: total minus what the kernel calls available.");
+    append_family(out, "ninfer:host_memory_total_bytes", "gauge", "This machine's memory, bytes.");
+    append_gauge(out, "ninfer:host_cpu_utilization_percent", "",
+                 monitor.host.cpu_utilization_percent);
+    append_gauge(out, "ninfer:host_memory_used_bytes", "",
+                 monitor.host.memory_used_bytes.has_value()
+                     ? std::optional<double>(static_cast<double>(*monitor.host.memory_used_bytes))
+                     : std::nullopt);
+    append_gauge(out, "ninfer:host_memory_total_bytes", "",
+                 monitor.host.memory_total_bytes.has_value()
+                     ? std::optional<double>(static_cast<double>(*monitor.host.memory_total_bytes))
+                     : std::nullopt);
+
+    // The scrape's own freshness check: it always has a value, and it grows when the sampler stops,
+    // so a stalled monitor is visible instead of looking like a machine that stopped working.
+    append(out, "ninfer:telemetry_sample_age_seconds", "gauge",
+           "How long ago the last device and host sample was taken, seconds.",
+           monitor.sample_age_seconds);
+}
+
 } // namespace
 
 void ServeMetrics::record_done(const GenerationOutcome& outcome) {
@@ -131,7 +219,8 @@ void ServeMetrics::record_rejection() {
     ++requests_rejected_total_;
 }
 
-std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample& sample) const {
+std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample& sample,
+                                 const MonitorFacts& monitor) const {
     const ninfer::RuntimeStats& stats = sample.stats;
     const double page_tokens =
         capacity.kv_capacity_pages == 0
@@ -229,6 +318,7 @@ std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample&
            "Cancelled prefills the context cache kept, so a retry resumes where they stopped.",
            static_cast<double>(stats.cancelled_prefills_salvaged));
     append_context_cache(out, stats);
+    append_hardware(out, monitor);
     return out;
 }
 

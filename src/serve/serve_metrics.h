@@ -27,7 +27,10 @@ public:
     // overload, an invalid or oversized prompt or media.
     void record_rejection();
 
-    [[nodiscard]] std::string render(const LoadCapacity& capacity, const LoadSample& sample) const;
+    // The machine's readings come from the monitor snapshot, which a background tick had already
+    // taken: scraping never calls the driver and never enters the Engine.
+    [[nodiscard]] std::string render(const LoadCapacity& capacity, const LoadSample& sample,
+                                     const MonitorFacts& monitor) const;
 
 private:
     mutable std::mutex mutex_;

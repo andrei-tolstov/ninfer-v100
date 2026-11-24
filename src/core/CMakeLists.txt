@@ -19,6 +19,8 @@ add_library(ninfer_core STATIC
   tensor.cpp
   weight_view.cpp
   decode_graph.cpp
+  gpu_telemetry.cpp
+  host_telemetry.cpp
   cuda_host_handshake.cu
   expert_delivery.cu
   evictable_kv_pool.cu

@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NInfer Monitor</title>
+<link rel="stylesheet" href="/monitor/monitor.css">
+</head>
+<body>
+
+<header class="topbar" id="panel-server">
+  <h1 class="brand">NInfer Monitor</h1>
+  <span class="pill down" id="server-state">Connecting</span>
+  <span class="brand-model" id="server-model"></span>
+  <span class="topbar-meta" id="server-meta"></span>
+  <span class="topbar-spacer"></span>
+  <span class="keypill" id="key-prompt" hidden>
+    <label class="key-label" for="api-key">API key</label>
+    <input class="key-input" id="api-key" type="password" autocomplete="off" spellcheck="false"
+           placeholder="required for /stats">
+    <button class="key-save" id="key-save" type="button">Save</button>
+  </span>
+</header>
+
+<p class="banner" id="offline-banner" hidden>Server not reachable</p>
+
+<main>
+
+  <section class="panel" id="panel-throughput" aria-labelledby="title-throughput">
+    <h2 class="title" id="title-throughput">Throughput</h2>
+    <div class="tiles">
+      <article class="tile" id="tile-decode">
+        <h3 class="tile-k">Decode tok/s</h3>
+        <p class="tile-v" id="decode-value">&#8212;</p>
+        <p class="tile-s" id="decode-note"></p>
+        <div class="spark" id="decode-spark"></div>
+      </article>
+      <article class="tile" id="tile-prefill">
+        <h3 class="tile-k">Prefill tok/s</h3>
+        <p class="tile-v" id="prefill-value">&#8212;</p>
+        <p class="tile-s" id="prefill-note"></p>
+        <div class="spark" id="prefill-spark"></div>
+      </article>
+      <article class="tile" id="tile-ttft">
+        <h3 class="tile-k">TTFT</h3>
+        <p class="tile-v" id="ttft-value">&#8212;</p>
+        <p class="tile-s" id="ttft-note"></p>
+        <div class="spark" id="ttft-spark"></div>
+      </article>
+    </div>
+    <div class="chart">
+      <div class="chart-head">
+        <h3 class="subtitle">Token throughput</h3>
+        <div class="legend">
+          <span class="legend-item"><i class="dot dot-c1"></i>Decode tok/s</span>
+          <span class="legend-item"><i class="dot dot-c2"></i>Prefill tok/s</span>
+        </div>
+      </div>
+      <div class="chart-body" id="throughput-chart"></div>
+      <p class="chart-note" id="chart-caption"></p>
+    </div>
+  </section>
+
+  <section class="panel" id="panel-scheduler" aria-labelledby="title-scheduler">
+    <h2 class="title" id="title-scheduler">Scheduler and queue</h2>
+    <div class="tiles">
+      <article class="tile">
+        <h3 class="tile-k">Running</h3>
+        <p class="tile-v" id="scheduler-running">&#8212;</p>
+        <p class="tile-s" id="scheduler-running-note"></p>
+      </article>
+      <article class="tile">
+        <h3 class="tile-k">Waiting</h3>
+        <p class="tile-v" id="scheduler-waiting">&#8212;</p>
+        <p class="tile-s" id="scheduler-waiting-note"></p>
+      </article>
+      <article class="tile">
+        <h3 class="tile-k">Queue depth</h3>
+        <p class="tile-v" id="queue-depth">&#8212;</p>
+        <p class="tile-s" id="queue-depth-note"></p>
+        <div class="spark" id="queue-depth-spark"></div>
+      </article>
+      <article class="tile">
+        <h3 class="tile-k">Admitted / peak</h3>
+        <p class="tile-v" id="admitted-value">&#8212;</p>
+        <p class="tile-s" id="admitted-note"></p>
+      </article>
+    </div>
+    <div class="stats stats-three" id="scheduler-stats"></div>
+    <h3 class="subtitle">Queue entries</h3>
+    <div class="list" id="queue-entries"></div>
+  </section>
+
+  <section class="panel" id="panel-kv" aria-labelledby="title-kv">
+    <h2 class="title" id="title-kv">KV cache and state</h2>
+    <div class="bars" id="kv-bars"></div>
+    <div class="stats stats-three" id="kv-stats"></div>
+  </section>
+
+  <section class="panel" id="panel-speculation" aria-labelledby="title-speculation">
+    <h2 class="title" id="title-speculation">Speculative decoding</h2>
+    <div class="tiles">
+      <article class="tile">
+        <h3 class="tile-k">Drafted tokens</h3>
+        <p class="tile-v" id="spec-drafted">&#8212;</p>
+        <p class="tile-s" id="spec-drafted-note"></p>
+      </article>
+      <article class="tile">
+        <h3 class="tile-k">Accepted tokens</h3>
+        <p class="tile-v" id="spec-accepted">&#8212;</p>
+        <p class="tile-s" id="spec-accepted-note"></p>
+      </article>
+      <article class="tile">
+        <h3 class="tile-k">Acceptance rate</h3>
+        <p class="tile-v" id="spec-rate">&#8212;</p>
+        <p class="tile-s" id="spec-rate-note"></p>
+      </article>
+    </div>
+    <div class="stats stats-three" id="spec-stats"></div>
+  </section>
+
+  <section class="panel" id="panel-devices" aria-labelledby="title-devices">
+    <h2 class="title" id="title-devices">Devices</h2>
+    <div class="gpu-grid" id="gpu-grid"></div>
+    <p class="note" id="device-note"></p>
+  </section>
+
+  <section class="panel" id="panel-host" aria-labelledby="title-host">
+    <h2 class="title" id="title-host">Host</h2>
+    <div class="tiles">
+      <article class="tile">
+        <h3 class="tile-k">CPU utilization</h3>
+        <p class="tile-v" id="host-cpu-value">&#8212;</p>
+        <p class="tile-s" id="host-cpu-note"></p>
+        <div class="spark" id="host-cpu-spark"></div>
+      </article>
+      <article class="tile">
+        <h3 class="tile-k">RAM used</h3>
+        <p class="tile-v" id="host-ram-value">&#8212;</p>
+        <p class="tile-s" id="host-ram-note"></p>
+        <div class="spark" id="host-ram-spark"></div>
+      </article>
+    </div>
+    <div class="bars" id="host-bars"></div>
+  </section>
+
+  <section class="panel" id="panel-pressure" aria-labelledby="title-pressure">
+    <h2 class="title" id="title-pressure">Cache pressure and reuse</h2>
+    <h3 class="subtitle">Pressure</h3>
+    <div class="stats stats-three" id="pressure-stats"></div>
+    <h3 class="subtitle">Reuse paths</h3>
+    <div class="stats stats-three" id="selection-stats"></div>
+    <h3 class="subtitle">Capture and state work</h3>
+    <div class="stats stats-three" id="capture-stats"></div>
+  </section>
+
+  <section class="panel" id="panel-requests" aria-labelledby="title-requests">
+    <h2 class="title" id="title-requests">Recent requests</h2>
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Req</th>
+            <th>Protocol</th>
+            <th>Model</th>
+            <th>Outcome</th>
+            <th>Finish</th>
+            <th>Prompt</th>
+            <th>Completion</th>
+            <th>tok/s</th>
+            <th>TTFT</th>
+            <th>Total</th>
+            <th>Prefix hit</th>
+            <th>Draft</th>
+            <th>Finished</th>
+          </tr>
+        </thead>
+        <tbody id="request-rows"></tbody>
+      </table>
+    </div>
+    <p class="note" id="requests-note"></p>
+  </section>
+
+</main>
+
+<script src="/monitor/monitor.js" defer></script>
+</body>
+</html>

@@ -4,6 +4,24 @@
 
 namespace ninfer::serve {
 
+const char* finish_reason_token(ninfer::FinishReason reason) noexcept {
+    switch (reason) {
+    case ninfer::FinishReason::None:
+        return "none";
+    case ninfer::FinishReason::OutputLimit:
+        return "output_limit";
+    case ninfer::FinishReason::ContextCapacity:
+        return "context_capacity";
+    case ninfer::FinishReason::StopToken:
+        return "stop_token";
+    case ninfer::FinishReason::StopString:
+        return "stop_string";
+    case ninfer::FinishReason::Cancelled:
+        return "cancelled";
+    }
+    return "unknown";
+}
+
 namespace {
 
 const char* internal_error_tag(RequestFailurePhase phase) noexcept {
