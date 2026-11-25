@@ -136,11 +136,9 @@ private:
     StopControl& control_;
 };
 
-// Everything the server borrows is declared after it -- the registry and the Engines inside it -- so
-// all of them are destroyed first, while ~HttpServer runs last. attach() starts the monitor's sampler
-// thread, whose tick asks those services for their counters, so stopping has to happen at scope exit
-// and not in the destructor: by then the registry is gone. This is the only cover for the exits that
-// never reach listen(), where the StopControl callback that would stop the server was never armed.
+// Stops the server, the monitor's sampler thread, and the services before ModelRegistry is destroyed.
+// Declared right after ModelRegistry so stack unwinding always calls server.stop() while registry_
+// is still alive, covering exits after attach() that never reach or return without StopControl.
 class ServerScope {
 public:
     explicit ServerScope(ninfer::serve::HttpServer& server) : server_(server) {}
@@ -336,7 +334,6 @@ int main(int argc, char** argv) {
 
     try {
         ninfer::serve::HttpServer server(options, logger, logging.terminal_panel());
-        const ServerScope server_scope(server);
         if (!server.bind()) {
             operational_log.bind_failure(options.host, options.port);
             return 1;
@@ -451,6 +448,7 @@ int main(int argc, char** argv) {
                     make_service(definition.options));
             },
             options.router());
+        const ServerScope server_scope(server);
         try {
             registry.load_startup_models();
         } catch (const std::exception& exception) {
