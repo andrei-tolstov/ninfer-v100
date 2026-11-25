@@ -845,13 +845,14 @@ list holds the last 24 finished requests, with token counts and timings and no p
 text.
 
 That snapshot is not a small document: on a server with one device whose history is full, `GET /stats`
-answers 46--50 kB, and about 35 kB of that is the history arrays the page plots -- measured on the
-running server, so the exact figure follows how many recent requests it happens to hold. A scrape of
-`/metrics` carries the current readings and no history, so `/metrics` is the route for anything that
-polls on a schedule -- a Prometheus scrape, an alert rule -- while `/stats` is what the page reads
-once a second to draw a window it could not rebuild from samples it was not given. The page's own
-three files are compiled in and served as they are, with no compressed copy in the build: 50 511 B,
-of 35 806 B of script, 7 759 B of style and 6 946 B of page. That is accepted on purpose -- one
+answers 42--50 kB (42 351 B measured on a V100 with 300 history samples and 24 recent requests), and
+about 35 kB of that is the history arrays the page plots -- measured on the running server, so the
+exact figure follows how many recent requests it happens to hold. A scrape of `/metrics` carries the
+current readings and no history (about 13.4 KiB and <0.1 ms render time for eight devices), so
+`/metrics` is the route for anything that polls on a schedule -- a Prometheus scrape, an alert rule --
+while `/stats` is what the page reads once a second to draw a window it could not rebuild from samples
+it was not given. The page's own three files are compiled in and served as they are, with no
+compressed copy in the build: 53 541 B, of 38 836 B of script, 7 759 B of style and 6 946 B of page. That is accepted on purpose -- one
 browser opens one diagnostic once, and what repeats after it is the poll of the readings, not these
 files.
 
