@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <utility>
 
 #if defined(_WIN32)
@@ -28,6 +29,7 @@ using InitFn     = NvmlReturn (*)();
 using ShutdownFn = NvmlReturn (*)();
 using ErrorFn    = const char* (*)(NvmlReturn);
 using ByIndexFn  = NvmlReturn (*)(unsigned int, NvmlDevice*);
+using CountFn      = NvmlReturn (*)(unsigned int*);
 using PciInfoFn  = NvmlReturn (*)(NvmlDevice, struct NvmlPciInfo*);
 using NameFn     = NvmlReturn (*)(NvmlDevice, char*, unsigned int);
 using UtilFn     = NvmlReturn (*)(NvmlDevice, struct NvmlUtilization*);
@@ -60,18 +62,25 @@ struct NvmlMemory {
     unsigned long long used;
 };
 
-// nvmlPciInfo_t as the _v3 call leaves it: the legacy bus id, the numeric identity, and the wide
-// bus id. Only the wide bus id is read, but the record has to be the size and shape the driver
-// writes into or the answer lands in the wrong field.
+// nvmlPciInfo_t as nvml.h declares it and nvmlDeviceGetPciInfo_v3 leaves it: the legacy bus id, the
+// numeric identity -- domain, bus, device, the combined vendor/device id and the subsystem id, with
+// no
+// function field, since that part reaches the driver inside the bus ids -- and the wide bus id.
+// Only
+// the wide bus id is read, but the record has to be the size and shape the driver writes into or
+// the
+// answer lands in the wrong field.
 struct NvmlPciInfo {
     char bus_id_legacy[kPciBusIdLegacyBytes];
     unsigned int domain;
     unsigned int bus;
     unsigned int device;
-    unsigned int function;
-    unsigned int device_id;
+    unsigned int pci_device_id;
+    unsigned int pci_subsystem_id;
     char bus_id[kPciBusIdBufferBytes];
 };
+static_assert(sizeof(NvmlPciInfo) == 68 && offsetof(NvmlPciInfo, bus_id) == 36,
+              "NvmlPciInfo has to stay the record nvml.h's nvmlPciInfo_t describes");
 
 const char* symbol_source(void* library, const char* name) {
 #if defined(_WIN32)
@@ -128,6 +137,13 @@ bool bus_ids_match(std::string_view cuda_bus_id, std::string_view nvml_bus_id) n
     return cuda == nvml;
 }
 
+void* match_slot(std::span<const NvmlSlot> slots, std::string_view cuda_bus_id) noexcept {
+    for (const NvmlSlot& slot : slots) {
+        if (bus_ids_match(cuda_bus_id, slot.bus_id)) { return slot.device; }
+    }
+    return nullptr;
+}
+
 struct GpuTelemetry::Nvml {
     ~Nvml() {
         if (initialized && shutdown != nullptr) { shutdown(); }
@@ -149,6 +165,7 @@ struct GpuTelemetry::Nvml {
     ShutdownFn shutdown  = nullptr;
     ErrorFn error_string = nullptr;
     ByIndexFn by_index   = nullptr;
+    CountFn count          = nullptr;
     PciInfoFn pci_info   = nullptr;
     NameFn name          = nullptr;
     UtilFn utilization   = nullptr;
@@ -193,6 +210,9 @@ std::shared_ptr<GpuTelemetry::Nvml> GpuTelemetry::load_nvml(std::vector<std::str
     nvml->shutdown      = load_symbol<ShutdownFn>(library, "nvmlShutdown");
     nvml->error_string  = load_symbol<ErrorFn>(library, "nvmlErrorString");
     nvml->by_index      = load_symbol<ByIndexFn>(library, "nvmlDeviceGetHandleByIndex_v2");
+    // Not required: an older driver without the count symbol is answered by the walk below stopping
+    // where by_index does, which is what a driver that cannot count is left with anyway.
+    nvml->count         = load_symbol<CountFn>(library, "nvmlDeviceGetCount_v2");
     nvml->pci_info      = load_symbol<PciInfoFn>(library, "nvmlDeviceGetPciInfo_v3");
     nvml->name          = load_symbol<NameFn>(library, "nvmlDeviceGetName");
     nvml->utilization   = load_symbol<UtilFn>(library, "nvmlDeviceGetUtilizationRates");
@@ -261,15 +281,16 @@ void GpuTelemetry::resolve(std::span<const int> devices) {
     // NVML numbers its devices in the driver's order, CUDA in the order this process chose, and
     // CUDA_DEVICE_ORDER or the runtime's own sorting moves a device between the two without moving
     // its slot on the bus. A PCI bus id is the one name both sides print for the same slot, so NVML
-    // is walked once here -- by_index answers until the slot numbers run out -- and a CUDA index
-    // keeps the NVML device with the matching bus id. Assuming the two numbers are equal would
-    // silently report the wrong card.
-    struct NvmlSlot {
-        NvmlDevice device;
-        std::string bus_id;
-    };
+    // is walked once here and each CUDA index keeps the NVML device with the matching bus id -- the
+    // matching itself is match_slot, above. Assuming the two numbers are equal would silently
+    // report
+    // the wrong card.
     std::vector<NvmlSlot> slots;
-    for (unsigned int slot_number = 0;; ++slot_number) {
+    // Where the driver has nvmlDeviceGetCount_v2, it says how far the walk can reach; without the
+    // symbol the walk stops where by_index refuses a slot, which is all an older driver answers.
+    unsigned int slot_count = 0;
+    const bool counted = nvml_->count != nullptr && nvml_->count(&slot_count) == kNvmlSuccess;
+    for (unsigned int slot_number = 0; !counted || slot_number < slot_count; ++slot_number) {
         NvmlDevice device = nullptr;
         if (nvml_->by_index(slot_number, &device) != kNvmlSuccess) { break; }
         NvmlPciInfo pci{};
@@ -282,20 +303,21 @@ void GpuTelemetry::resolve(std::span<const int> devices) {
         handle.index = index;
         char bus_id[kPciBusIdBufferBytes] = {};
         if (cudaDeviceGetPCIBusId(bus_id, kPciBusIdBufferBytes, index) == cudaSuccess) {
-            for (const NvmlSlot& slot : slots) {
-                if (bus_ids_match(bus_id, slot.bus_id)) {
-                    handle.device = slot.device;
-                    break;
-                }
-            }
+            handle.device = match_slot(slots, bus_id);
         }
+        // The row stays with only its index filled in: a panel that drew one fewer card could not
+        // say
+        // which device the driver refused, and an unnamed row is what tells the operator to look.
         if (handle.device == nullptr) {
             report_.push_back("device telemetry: CUDA device " + std::to_string(index) +
-                              " has no matching NVML handle, so the monitor leaves it out");
-        } else if (nvml_->name != nullptr) {
+                              " has no matching NVML handle, so its row shows no readings");
+        } else {
             char name[kNameBufferBytes] = {};
             if (nvml_->name(handle.device, name, kNameBufferBytes) == kNvmlSuccess) {
                 handle.name = name;
+            } else {
+                report_.push_back("device telemetry: CUDA device " + std::to_string(index) +
+                                  " answered for no device name, so its row is unnamed");
             }
         }
         handles_.push_back(std::move(handle));

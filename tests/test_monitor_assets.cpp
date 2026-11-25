@@ -29,17 +29,52 @@ bool starts_with(std::string_view value, std::string_view prefix) {
 // from the compiled-in table, so the test cannot drift from the files the build actually embeds.
 constexpr std::string_view monitor_prefix = "/monitor/";
 
-// Every attribute="value" of that name in the markup, in document order.
+// What ends one srcset candidate, and what ends a bare attribute value: the '>' that closes the tag
+// ends only the latter, because a candidate list is still inside its own quotes or its own tag.
+constexpr std::string_view blanks    = " \t\r\n\f";
+constexpr std::string_view bare_ends = " \t\r\n\f>";
+
+// Every attribute value of that name in the markup, in document order. A value comes in three
+// shapes, "double quoted", 'single quoted' and bare, and a reader that knows only the first reads
+// only the markup that happens to be written that way today: rewriting href="/monitor/x" as
+// href=/monitor/x or as href='/monitor/x' takes it out of the filter and leaves it in the page.
+// srcset is a list rather than a reference, and every candidate in it is a fetch of its own.
 std::vector<std::string> references(std::string_view markup, std::string_view attribute) {
-    const std::string needle = std::string(attribute) + "=\"";
+    const std::string needle = std::string(attribute) + "=";
     std::vector<std::string> found;
     for (std::size_t at = markup.find(needle); at != std::string_view::npos;
          at             = markup.find(needle, at + 1)) {
         const std::size_t begin = at + needle.size();
-        const std::size_t end   = markup.find('"', begin);
-        if (end == std::string_view::npos) { break; }
-        found.emplace_back(markup.substr(begin, end - begin));
-        at = end;
+        std::string_view value;
+        if (begin < markup.size() && (markup[begin] == '"' || markup[begin] == '\'')) {
+            const char quote      = markup[begin];
+            const std::size_t end = markup.find(quote, begin + 1);
+            if (end == std::string_view::npos) { break; }
+            value = markup.substr(begin + 1, end - begin - 1);
+            at    = end;
+        } else {
+            const std::size_t last = markup.find_first_of(bare_ends, begin);
+            const std::size_t stop = last == std::string_view::npos ? markup.size() : last;
+            value = markup.substr(begin, stop - begin);
+            at    = begin + value.size() - 1;
+        }
+        if (attribute != "srcset") {
+            if (!value.empty()) { found.emplace_back(value); }
+            continue;
+        }
+        for (std::size_t piece = 0; piece < value.size();) {
+            const std::size_t comma = value.find(',', piece);
+            const std::size_t stop  = comma == std::string_view::npos ? value.size() : comma;
+            std::string_view candidate = value.substr(piece, stop - piece);
+            const std::size_t url      = candidate.find_first_not_of(blanks);
+            if (url != std::string_view::npos) {
+                candidate = candidate.substr(url);
+                const std::size_t space = candidate.find_first_of(blanks);
+                if (space != std::string_view::npos) { candidate = candidate.substr(0, space); }
+                if (!candidate.empty()) { found.emplace_back(candidate); }
+            }
+            piece = stop + 1;
+        }
     }
     return found;
 }
@@ -50,6 +85,65 @@ bool leaves_the_server(std::string_view reference) {
     return reference.find("://") != std::string_view::npos ||
            reference.find("data:") != std::string_view::npos ||
            starts_with(reference, "//");
+}
+
+// Whether a pair of slashes appears anywhere in the markup. Markup has no strings of its own, so a
+// pair this reader never opened is still host-relative to the parser that reads the page: the
+// whole-file pair is what turns the per-attribute reader from a sample into a gate.
+bool carries_double_slash(std::string_view markup) {
+    return markup.find("//") != std::string_view::npos;
+}
+
+// The string literals of a script, in source order, with the comments stepped over. A script
+// reaches outside its server from inside a literal, where no markup filter can see it: a fetch of
+// "//host/stats" asks for this server's path on somebody else's machine. Comments are stepped over
+// because this page describes that very shape in prose, and prose read as a reference leaves a
+// defect report nobody can act on. Regex literals are not recognised as anything but operators: one
+// carrying a quote would read as a literal, and that reads as this test failing rather than as a
+// page passing it.
+std::vector<std::string> string_literals(std::string_view source) {
+    std::vector<std::string> found;
+    for (std::size_t at = 0; at < source.size();) {
+        const char c = source[at];
+        if (c == '/' && at + 1 < source.size()) {
+            if (source[at + 1] == '/') {
+                const std::size_t end = source.find('\n', at);
+                at = end == std::string_view::npos ? source.size() : end;
+                continue;
+            }
+            if (source[at + 1] == '*') {
+                const std::size_t end = source.find("*/", at + 2);
+                at = end == std::string_view::npos ? source.size() : end + 2;
+                continue;
+            }
+        }
+        if (c == '"' || c == '\'' || c == '`') {
+            std::string literal;
+            std::size_t next = at + 1;
+            while (next < source.size() && source[next] != c) {
+                if (source[next] == '\\' && next + 1 < source.size()) {
+                    next += 2;
+                    continue;
+                }
+                literal.push_back(source[next]);
+                next += 1;
+            }
+            found.push_back(std::move(literal));
+            at = next < source.size() ? next + 1 : source.size();
+            continue;
+        }
+        at += 1;
+    }
+    return found;
+}
+
+// Whether any literal opens with a pair of slashes: the one shape a page like this has no reason to
+// write and every reason not to.
+bool reads_a_host_relative_path(const std::vector<std::string>& literals) {
+    for (const std::string& literal : literals) {
+        if (starts_with(literal, "//")) { return true; }
+    }
+    return false;
 }
 
 } // namespace
@@ -75,6 +169,40 @@ int main() {
                           "a compiled-in monitor file is not reachable by its own name");
     }
 
+    // The two readers are proven on planted values before they are trusted on the files the build
+    // embeds: a reader that misses a single-quoted value, a bare value, a srcset candidate or a
+    // host-relative literal passes every page it was written for, which is not the same thing as a
+    // reader that works. These samples live here; no monitor file carries a defect for them.
+    {
+        const std::string markup = "<link href='//elsewhere/x.css'>"
+                                   "<link href=//elsewhere/y.css>"
+                                   "<img srcset='a.png 1x, //elsewhere/z.png 2x'>";
+        const std::vector<std::string> hrefs = references(markup, "href");
+        failures += check(hrefs.size() == 2 && hrefs[0] == "//elsewhere/x.css" &&
+                              hrefs[1] == "//elsewhere/y.css",
+                          "the reference reader misses a single-quoted or bare attribute value");
+        failures += check(hrefs.size() == 2 && leaves_the_server(hrefs[0]) &&
+                              leaves_the_server(hrefs[1]),
+                          "a reference in a quoting the reader knows is not filtered");
+        const std::vector<std::string> candidates = references(markup, "srcset");
+        failures += check(candidates.size() == 2 && !leaves_the_server(candidates[0]) &&
+                              leaves_the_server(candidates[1]),
+                          "the reference reader misses a srcset candidate or a host-relative one");
+        failures += check(carries_double_slash(markup), "a pair of slashes in markup is not seen");
+
+        const std::string code  = "const routes = [\"/stats\"];\n"
+                                  "// never fetch(\"//elsewhere/stats\"): that asks a stranger\n"
+                                  "fetch(\"//elsewhere/stats\");\n";
+        failures += check(reads_a_host_relative_path(string_literals(code)),
+                          "a host-relative literal in a script is not seen");
+        const std::string prose = "// a fetch of \"//elsewhere/stats\" is what must not happen\n"
+                                  "const route = \"/stats\";";
+        const std::vector<std::string> prose_literals = string_literals(prose);
+        failures += check(prose_literals.size() == 1 && prose_literals[0] == "/stats" &&
+                              !reads_a_host_relative_path(prose_literals),
+                          "the literal reader does not step over what a comment only says");
+    }
+
     if (page != nullptr) {
         failures += check(starts_with(page->content_type, "text/html"),
                           "the monitor page is not served as HTML");
@@ -83,6 +211,11 @@ int main() {
         // it still draws when the machine it runs on has no route out.
         failures += check(body.find("://") == std::string::npos,
                           "the monitor page reaches out past the server");
+        // And no pair of slashes anywhere in the file, not merely in the attributes this reader
+        // knows to open: quoting a reference differently, or moving one into an attribute no
+        // reader names, is a page that reaches out while the filter still reports nothing.
+        failures += check(!carries_double_slash(body),
+                          "the page carries a pair of slashes, which reads as host-relative");
         // The markup is where a reference lives, so this is where the filter belongs. A reference
         // that leaves the box, or that names a file the build did not embed, shows up as a panel
         // that never fills in rather than as an error the reader can act on.
@@ -146,6 +279,29 @@ int main() {
         failures += check(without_svg_ns.find("://") == std::string::npos &&
                               body.find("data:") == std::string::npos,
                           "the monitor script loads something from outside the server");
+        // A pair of slashes with no scheme in front of it is the other way out of the same box,
+        // and in a script it lives inside a literal, where no markup filter reaches: the page
+        // names this server's paths, so a literal opening with a pair of slashes asks a stranger.
+        const std::vector<std::string> literals = string_literals(body);
+        failures += check(!reads_a_host_relative_path(literals),
+                          "the monitor script reads a path off somebody else's server");
+        // The routes the page asks for, as its own code states them: /health and /stats and
+        // nothing else. The serving documentation names that pair as what the page is built from,
+        // and /metrics is the route a reader would reach for next, so a page that never asks for
+        // it does not name it either.
+        std::size_t health = 0;
+        std::size_t stats  = 0;
+        std::size_t other  = 0;
+        for (const std::string& literal : literals) {
+            if (!starts_with(literal, "/")) { continue; }
+            if (literal == "/health") { health += 1; }
+            else if (literal == "/stats") { stats += 1; }
+            else { other += 1; }
+        }
+        failures += check(health >= 1 && stats >= 1 && other == 0,
+                          "the monitor script polls a route other than /health and /stats");
+        failures += check(body.find("/metrics") == std::string::npos,
+                          "the monitor script names /metrics, which it never polls");
         // The shapes are drawn by the page, so a build cannot carry a chart library in it.
         failures += check(body.find("<svg") == std::string::npos &&
                               body.find("canvas") == std::string::npos,

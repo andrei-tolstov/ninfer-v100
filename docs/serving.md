@@ -445,7 +445,7 @@ up. A router instead unloads the failed model once its requests are gone and rep
 | `GET /v1/load` | serving capacity, current load, and monotonic token counters (see [Load](#load)) |
 | `GET /metrics` | Prometheus text with llama.cpp's `--metrics` series plus NInfer's (see [Metrics](#metrics)) |
 | `GET /stats` | the `/v1/load` snapshot plus the ingress peak and every Engine counter since startup (see [Stats](#stats)) |
-| `GET /monitor` | the monitor page, with its files at `/monitor/monitor.js` and `/monitor/monitor.css`; no API key, the readings it polls do (see [Monitor](#monitor)) |
+| `GET /monitor` | the monitor page, with its files at `/monitor/monitor.js` and `/monitor/monitor.css`; no API key, and it polls the keyless `/health` alongside the key-bearing `/stats` (see [Monitor](#monitor)) |
 | `GET /slots` | per-cell occupancy of the private context cache (see [Slots](#slots)) |
 | `POST /slots/{id}?action=save\|restore\|erase` | save a retained session to a file, restore one, or evict one (see [Slots](#slots)) |
 | `GET /props` | llama.cpp-shaped server properties: default sampling, context, lanes, modalities (see [Props](#props)) |
@@ -823,13 +823,14 @@ than a zero, so a card that stopped answering is missing from the scrape;
 ### Monitor
 
 `GET /monitor` serves a monitoring page compiled into every `ninfer-serve` build, with its two files
-under `/monitor/`. It draws the same information as `/stats` and `/metrics` in a browser: the
-devices' utilization, memory, temperature, power and negotiated PCIe link, the host's CPU and memory,
-the Engine's token rates and queue depth, first-token time, and the requests that finished last. The
-page asks for the API key once and then polls those two routes like any other client, so it needs no
-key for itself and there is no option to turn it off; it is served on the main port and on
-`--stats-port`. A deployment that must not reveal even that a monitor exists runs behind a proxy that
-answers `/monitor` itself.
+under `/monitor/`. It draws what `/stats` publishes -- the same readings `/metrics` carries -- in a
+browser: the devices' utilization, memory, temperature, power and negotiated PCIe link, the host's
+CPU and memory, the Engine's token rates and queue depth, first-token time, and the requests that
+finished last. The page asks for the API key once and then polls `/health` and `/stats` like any
+other client, the first answered without a key and the second not; the page itself needs no key and
+there is no option to turn it off, and it is served on the main port and on `--stats-port`. A
+deployment that must not reveal even that a monitor exists runs behind a proxy that answers
+`/monitor` itself.
 
 The readings come from one sampler on its own thread, once a second: the device driver for the
 devices, procfs for the host, and the counters the Engine already publishes for the rates. The driver
@@ -848,11 +849,16 @@ answers 46--50 kB, and about 35 kB of that is the history arrays the page plots 
 running server, so the exact figure follows how many recent requests it happens to hold. A scrape of
 `/metrics` carries the current readings and no history, so `/metrics` is the route for anything that
 polls on a schedule -- a Prometheus scrape, an alert rule -- while `/stats` is what the page reads
-once a second to draw a window it could not rebuild from samples it was not given.
+once a second to draw a window it could not rebuild from samples it was not given. The page's own
+three files are compiled in and served as they are, with no compressed copy in the build: 50 511 B,
+of 35 806 B of script, 7 759 B of style and 6 946 B of page. That is accepted on purpose -- one
+browser opens one diagnostic once, and what repeats after it is the poll of the readings, not these
+files.
 
 ```bash
 curl -H "Authorization: Bearer local-secret" http://127.0.0.1:8081/stats | jq .hardware
 ```
+
 ### WebUI
 
 A build configured with `-DNINFER_WEBUI_DIR=<dir>` compiles the files of a built WebUI into
@@ -1953,9 +1959,9 @@ page and the two files it loads, and, when a WebUI is compiled in, the WebUI's o
 files. None of them reveals a reading: they say that a server is there and give a browser what it
 needs to draw a page. Everything else needs the key, `GET /stats` and `GET /metrics` included, on
 `--stats-port` exactly as on the main port -- both carry the engine's counters and the machine's
-readings. The monitor page is on the first side of that line and the two routes it polls are on the
-second: opening it needs no key, and it asks for one when a poll of those routes is refused (see
-[Monitor](#monitor)).
+readings. The monitor page is on the first side of that line, as is the `GET /health` it polls; the
+`GET /stats` it polls is on the second, so opening the page needs no key and it asks for one when a
+poll of `/stats` is refused (see [Monitor](#monitor)).
 
 ```bash
 curl http://127.0.0.1:8080/v1/models \

@@ -136,13 +136,18 @@ private:
     StopControl& control_;
 };
 
-// Stops the server, the monitor's sampler thread, and the services before ModelRegistry is destroyed.
-// Declared right after ModelRegistry so stack unwinding always calls server.stop() while registry_
-// is still alive, covering exits after attach() that never reach or return without StopControl.
+// Stops the server, the monitor's sampler thread and the services, then joins the accept loops
+// whose sockets stop() only closed: a loop still running reads registry_ from the thread it was
+// started on, and stop() itself waits for nothing. Declared right after ModelRegistry so stack
+// unwinding always runs this while the registry is still alive, covering exits after attach() that
+// never reach or return without StopControl.
 class ServerScope {
 public:
     explicit ServerScope(ninfer::serve::HttpServer& server) : server_(server) {}
-    ~ServerScope() { server_.stop(); }
+    ~ServerScope() {
+        server_.stop();
+        server_.drain_listeners();
+    }
     ServerScope(const ServerScope&)            = delete;
     ServerScope& operator=(const ServerScope&) = delete;
 
@@ -448,6 +453,7 @@ int main(int argc, char** argv) {
                     make_service(definition.options));
             },
             options.router());
+        // Stays declared after `ModelRegistry registry`: the loops drained here read it.
         const ServerScope server_scope(server);
         try {
             registry.load_startup_models();

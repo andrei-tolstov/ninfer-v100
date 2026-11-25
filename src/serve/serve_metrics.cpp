@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace ninfer::serve {
 namespace {
@@ -135,43 +136,95 @@ void append_reading(std::string& out, const char* name, const std::string& label
     out.append(" ").append(text).append("\n");
 }
 
+// One family of device readings: the header it is described by, and the reading of one device that
+// fills it. This table order is the order the families are written in, and one family's samples of
+// every device are written before the next family starts. That is what the Prometheus text format
+// (0.0.4) asks of a metric family: its samples are one block, opened by its own # TYPE line.
+// Looping the devices outside the families -- each card's ten readings, then the next card's --
+// leaves every GPU family in as many fragments as there are cards, and a scrape of a two-GPU host
+// is rejected whole rather than losing one series.
+struct DeviceFamily {
+    const char* name;
+    const char* type;
+    const char* help;
+    void (*reading)(std::string& out, const char* name, const std::string& labels,
+                    const ninfer::DeviceTelemetry& device);
+};
+
+const DeviceFamily kDeviceFamilies[] = {
+    {"ninfer:gpu_utilization_percent", "gauge",
+     "What the device reported as its own utilization, percent.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.utilization_percent);
+     }},
+    {"ninfer:gpu_memory_used_bytes", "gauge",
+     "Device memory the driver has committed, including to other processes.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.memory_used_bytes);
+     }},
+    {"ninfer:gpu_memory_total_bytes", "gauge", "Device memory the driver reports for that device.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.memory_total_bytes);
+     }},
+    {"ninfer:gpu_temperature_celsius", "gauge", "The device sensor reading, Celsius.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.temperature_celsius);
+     }},
+    {"ninfer:gpu_power_watts", "gauge", "What the device is drawing, watts.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.power_watts);
+     }},
+    {"ninfer:gpu_power_limit_watts", "gauge",
+     "The power limit the device is running under, watts.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.power_limit_watts);
+     }},
+    // A monotonically accumulated reading, so the name says _total and the header says counter.
+    {"ninfer:gpu_energy_joules_total", "counter", "Board energy since the driver loaded, joules.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.energy_joules);
+     }},
+    {"ninfer:gpu_pcie_link_generation", "gauge",
+     "The PCIe link generation the device is trained to.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.pcie_link_generation);
+     }},
+    {"ninfer:gpu_pcie_link_width", "gauge",
+     "The PCIe link width the device is trained to, in lanes.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.pcie_link_width);
+     }},
+    {"ninfer:gpu_sm_clock_megahertz", "gauge", "The current SM clock as the device reports it.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.sm_clock_mhz);
+     }},
+};
+
 // The device and host readings, in the units each family name states. Device names stay out of the
 // label sets: a name is a string that changes with the card, and a label set has to stay small and
 // stable for anyone aggregating across servers. The name is on /stats, where it is only read.
 void append_hardware(std::string& out, const MonitorFacts& monitor) {
-    append_family(out, "ninfer:gpu_utilization_percent", "gauge",
-                  "What the device reported as its own utilization, percent.");
-    append_family(out, "ninfer:gpu_memory_used_bytes", "gauge",
-                  "Device memory the driver has committed, including to other processes.");
-    append_family(out, "ninfer:gpu_memory_total_bytes", "gauge",
-                  "Device memory the driver reports for that device.");
-    append_family(out, "ninfer:gpu_temperature_celsius", "gauge",
-                  "The device sensor reading, Celsius.");
-    append_family(out, "ninfer:gpu_power_watts", "gauge", "What the device is drawing, watts.");
-    append_family(out, "ninfer:gpu_power_limit_watts", "gauge",
-                  "The power limit the device is running under, watts.");
-    // A monotonically accumulated reading, so the name says _total and the header says counter.
-    append_family(out, "ninfer:gpu_energy_joules_total", "counter",
-                  "Board energy since the driver loaded, joules.");
-    append_family(out, "ninfer:gpu_pcie_link_generation", "gauge",
-                  "The PCIe link generation the device is trained to.");
-    append_family(out, "ninfer:gpu_pcie_link_width", "gauge",
-                  "The PCIe link width the device is trained to, in lanes.");
-    append_family(out, "ninfer:gpu_sm_clock_megahertz", "gauge",
-                  "The current SM clock as the device reports it.");
+    // One label set per device, built once and read by every family.
+    std::vector<std::string> labels;
+    labels.reserve(monitor.devices.size());
     for (const ninfer::DeviceTelemetry& device : monitor.devices) {
-        const std::string quote  = "\"";
-        const std::string labels = "gpu=" + quote + std::to_string(device.index) + quote;
-        append_reading(out, "ninfer:gpu_utilization_percent", labels, device.utilization_percent);
-        append_reading(out, "ninfer:gpu_temperature_celsius", labels, device.temperature_celsius);
-        append_reading(out, "ninfer:gpu_power_watts", labels, device.power_watts);
-        append_reading(out, "ninfer:gpu_power_limit_watts", labels, device.power_limit_watts);
-        append_reading(out, "ninfer:gpu_energy_joules_total", labels, device.energy_joules);
-        append_reading(out, "ninfer:gpu_memory_used_bytes", labels, device.memory_used_bytes);
-        append_reading(out, "ninfer:gpu_memory_total_bytes", labels, device.memory_total_bytes);
-        append_reading(out, "ninfer:gpu_pcie_link_generation", labels, device.pcie_link_generation);
-        append_reading(out, "ninfer:gpu_pcie_link_width", labels, device.pcie_link_width);
-        append_reading(out, "ninfer:gpu_sm_clock_megahertz", labels, device.sm_clock_mhz);
+        labels.push_back("gpu=\"" + std::to_string(device.index) + "\"");
+    }
+    for (const DeviceFamily& family : kDeviceFamilies) {
+        append_family(out, family.name, family.type, family.help);
+        for (std::size_t i = 0; i < monitor.devices.size(); ++i) {
+            family.reading(out, family.name, labels[i], monitor.devices[i]);
+        }
     }
 
     append_family(out, "ninfer:host_cpu_utilization_percent", "gauge",

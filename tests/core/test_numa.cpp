@@ -706,15 +706,31 @@ void test_numa_pr1_regressions() {
 
         // N6: bind_pinned_shards counts out-of-range shard (`offset >= size_bytes`) as failure.
         char dummy_buf[4096]{};
-        const int valid_node = host_numa_topology().nodes.front().node_id;
+        const NumaTopology live = host_numa_topology();
+        require(!live.nodes.empty(), "N6 needs a host topology with at least one node");
+        const int valid_node = live.nodes.front().node_id;
+        // The in-range shard is the one a restricted kernel refuses (EPERM, ENOSYS), and its node
+        // would then join the failure list below. Probing it alone first is what keeps the strict
+        // expectation on the out-of-range shard from depending on this host letting mbind through.
+        const std::array<HostNumaShard, 1> probe_shards{HostNumaShard{0, 4096, valid_node}};
+        std::vector<int> probe_failed;
+        const bool probe_ok = bind_pinned_shards(dummy_buf, 4096, probe_shards, &probe_failed);
         const std::array<HostNumaShard, 2> oob_shards{
             HostNumaShard{0, 4096, valid_node},
             HostNumaShard{4096, 4096, 1},
         };
         std::vector<int> oob_failed;
         const bool oob_ok = bind_pinned_shards(dummy_buf, 4096, oob_shards, &oob_failed);
-        require(!oob_ok && oob_failed.size() == 1 && oob_failed[0] == 1,
-                "N6 bind_pinned_shards must mark offset >= size_bytes as failed");
+        if (probe_ok) {
+            require(!oob_ok && oob_failed.size() == 1 && oob_failed[0] == 1,
+                    "N6 bind_pinned_shards must mark offset >= size_bytes as failed");
+        } else {
+            // This kernel refused the in-range shard too, so that node id is in the list as well;
+            // what still has to hold here is that the out-of-range shard named its node.
+            require(!oob_ok &&
+                        std::find(oob_failed.begin(), oob_failed.end(), 1) != oob_failed.end(),
+                    "N6 bind_pinned_shards must name the out-of-range shard as failed");
+        }
 
         // kUnknownPinnedBytes (disk residency) test coverage on 2P and 1P.
         const auto plan_unk_2p =

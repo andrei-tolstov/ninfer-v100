@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include <iostream>
+#include <span>
 #include <string>
 #include <thread>
 
@@ -77,6 +78,30 @@ int check_monitor_listener(httplib::Server& listener) {
                           page->get_header_value("Vary") == "Accept-Encoding",
                       "a polled file must say to revalidate and what its tag varies by");
 
+    // What a monitor answer says about itself beyond what it carries: the file is its own type and
+    // nothing but this build's own script, stylesheet and origin may run, be loaded or frame the
+    // page. One registration answers on the serving port and on the pollers' one, so the same holds
+    // on both. A wildcard source or an "unsafe-" escape would make a page that needs no credential
+    // worth attacking, so neither belongs anywhere in the policy.
+    const auto monitor_headers = [](const httplib::Result& answer) {
+        if (!answer) { return false; }
+        const std::string policy = answer->get_header_value("Content-Security-Policy");
+        return answer->get_header_value("X-Content-Type-Options") == "nosniff" &&
+               policy.find("default-src 'self'") != std::string::npos &&
+               policy.find("script-src 'self'") != std::string::npos &&
+               policy.find("style-src 'self'") != std::string::npos &&
+               policy.find("img-src 'self'") != std::string::npos &&
+               policy.find("font-src 'self'") != std::string::npos &&
+               policy.find("connect-src 'self'") != std::string::npos &&
+               policy.find("frame-ancestors 'none'") != std::string::npos &&
+               policy.find("base-uri 'none'") != std::string::npos &&
+               policy.find("object-src 'none'") != std::string::npos &&
+               policy.find("unsafe-") == std::string::npos && policy.find('*') == std::string::npos;
+    };
+    failures += check(monitor_headers(page) && monitor_headers(script) && monitor_headers(sheet),
+                      "a monitor answer must carry nosniff and a Content-Security-Policy with no "
+                      "wildcard source and no unsafe- escape");
+
     // What a revalidating client really sends: the tag back verbatim, the same tag with its weak flag
     // (a conditional GET compares values, not flags: RFC 9110 8.8.3.2), the tag after another one in
     // the same header, or the wildcard. Each of those is a whole file the server must not send again.
@@ -111,6 +136,96 @@ int check_monitor_listener(httplib::Server& listener) {
 
     listener.stop();
     running.join();
+    return failures;
+}
+
+// The two answers one precompressed static file owes, asked of write_static_asset itself with no
+// route and no transport in between: what a client that has never seen the file is told, and what
+// the client that revalidates it is told. The WebUI's catch-all handler reaches this same function,
+// so it is also where the monitor's own headers must not turn up.
+int check_static_asset_encoding() {
+    int failures = 0;
+    const std::string payload = "the bytes a precompressed asset carries";
+    ninfer::serve::WebUiAsset asset;
+    asset.path         = "synthetic.gz";
+    asset.content_type = "text/plain";
+    asset.encoding     = "gzip";
+    asset.etag         = "\"synthetic-1\"";
+    asset.bytes        = std::span<const unsigned char>(
+        reinterpret_cast<const unsigned char*>(payload.data()), payload.size());
+
+    httplib::Request req;
+    req.method = "GET";
+    req.path   = "/synthetic.gz";
+    httplib::Response served;
+    ninfer::serve::write_static_asset(req, served, asset);
+    // cpp-httplib fills in 200 after the handler returns when the handler left the status unset, so
+    // the served case is "not the 304": what this function decides is which body and which headers.
+    failures += check(served.body == payload &&
+                          served.status != httplib::StatusCode::NotModified_304 &&
+                          served.get_header_value("Content-Encoding") == "gzip" &&
+                          served.get_header_value("ETag") == asset.etag &&
+                          served.get_header_value("Vary") == "Accept-Encoding" &&
+                          served.get_header_value("Cache-Control") == "no-cache",
+                      "a precompressed asset must be answered with the encoding its bytes are in");
+    // Those headers belong to the monitor's routes, not to the static writer the WebUI shares: put
+    // them here and every WebUI answer changes under a task that did not ask for it.
+    failures += check(!served.has_header("Content-Security-Policy") &&
+                          !served.has_header("X-Content-Type-Options"),
+                      "the monitor's headers must not reach the shared static-file writer");
+
+    req.headers.emplace("If-None-Match", std::string(asset.etag));
+    httplib::Response again;
+    ninfer::serve::write_static_asset(req, again, asset);
+    failures += check(again.status == httplib::StatusCode::NotModified_304 && again.body.empty() &&
+                          !again.has_header("Content-Encoding"),
+                      "a 304 must not carry a Content-Encoding for the body it does not have");
+    failures += check(again.get_header_value("ETag") == asset.etag &&
+                          again.get_header_value("Vary") == "Accept-Encoding" &&
+                          again.get_header_value("Cache-Control") == "no-cache",
+                      "a 304 must keep the headers its cache needs in order to revalidate");
+    return failures;
+}
+
+// The step between stop() and the destruction of anything the accept loops read. stop() closes the
+// listening sockets and stops the services without waiting; drain_listeners() is the waiting half,
+// and apps/serve takes it before ModelRegistry goes away. This server never reaches attach() or
+// listen(), so what is checked is what the pair leaves behind: no joinable startup listener, a
+// second call with nothing left to do, and a destructor with nothing to join. A hang or a throw
+// from the second call, or from ~HttpServer, fails the run the same way.
+int check_listener_drain() {
+    int failures = 0;
+    int port     = 0;
+    {
+        httplib::Server probe;  // holds one free loopback port, released when the scope ends
+        port = probe.bind_to_any_port("127.0.0.1");
+    }
+    if (port <= 0) {
+        std::cerr << "the listener drain test could not bind a loopback port\n";
+        return failures + 1;
+    }
+    ninfer::serve::ServeOptions options;
+    options.host       = "127.0.0.1";
+    options.port       = port;
+    options.stats_port = 0;  // one accept loop: the startup listener
+    // No registry is attached and no logger is given: nothing is ever routed, so neither the
+    // readiness gate nor the request loggers run and the null logger is never dereferenced.
+    ninfer::serve::HttpServer server(options, nullptr);
+    failures += check(server.bind(), "the drain test server could not bind the port it was given");
+    server.start_serving_during_startup();
+    failures += check(server.serving_during_startup(), "the startup accept loop never started");
+    // What the loop answers is not asked here. httplib listens with SO_REUSEPORT, so a test
+    // beside this one can hold the same port and be handed the connection: a client of this
+    // server would then wait for an answer that never arrives. The lifecycle of the loop is what
+    // this test owns, and serving_during_startup() reports it without a socket: true while the
+    // accept thread runs, false once drain_listeners() has joined it.
+    server.stop();
+    server.drain_listeners();
+    failures += check(!server.serving_during_startup(),
+                      "drain_listeners() must have joined the startup accept loop");
+    server.drain_listeners();  // idempotent: nothing joinable is left to wait for
+    failures += check(!server.serving_during_startup(),
+                      "a second drain_listeners() must find no accept loop to join");
     return failures;
 }
 
@@ -230,6 +345,8 @@ int main() {
     httplib::Server poller_listener;
     failures += check_monitor_listener(main_listener);
     failures += check_monitor_listener(poller_listener);
+    failures += check_static_asset_encoding();
+    failures += check_listener_drain();
 
     if (failures == 0) { std::cout << "http routes tests passed\n"; }
     return failures == 0 ? 0 : 1;

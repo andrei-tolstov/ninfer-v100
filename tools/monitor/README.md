@@ -25,7 +25,14 @@ After a restart, a server start of its own (uptime going down) or a `503` while 
 the watchdog waits `--grace-seconds` (default 90) before it can act again. After `--max-restarts`
 restarts (default 3) within `--restart-window-seconds` (default 1800) it stops restarting and only
 reports, since a wedge that keeps returning needs a person. It prints one status line per poll
-(`--interval`, default 15 s).
+(`--interval`, default 15 s). Each poll's `GET /stats` gives up after `--timeout` seconds
+(default 5), and `--restart-command` gets `--restart-timeout-s` seconds (default 120) before it is
+killed and reported as `RESTART TIMEOUT`: a restart command that hangs would otherwise silence the
+polling and the sensor with it, and the next poll runs on schedule either way.
+
+The `--max-restarts` budget is spent when the restart command is started, not when it is known to have
+worked. A restart that fails or is cut off by its timeout has still used one of the restarts the
+window allows, so a restart command that does not work cannot be retried forever.
 
 ## Thermal protection
 
@@ -33,14 +40,21 @@ reports, since a wedge that keeps returning needs a person. It prints one status
 the reading joins the status line under `--sensor-label` (default `Sensor`). Without
 `--sensor-command` the watchdog does exactly what it did before.
 
-A reading is the last number the command prints on standard output, taken only when the command
-exited 0: a helper that says something on its way to the sensor puts that text first, and a failing
-command's number describes nothing. A number outside -50..200 Celsius -- the range any real sensor
-reports -- is that other text rather than a temperature, and a command that runs longer than
-`--sensor-timeout-s` (default 5 s, and never longer than `--interval`, since the sensor is read once
-a poll) is a command that did not answer. Any of these reads as `Sensor=?` and never disturbs the
-wedge detector; a sensor that stays unread for `--sensor-unknown-s` (default 60 s) is reported as
-`SENSOR UNKNOWN` in the status line.
+A reading is the last whitespace-separated token of the last non-empty line the command printed on
+standard output, taken only when the command exited 0, and that token has to be a number all by
+itself. A helper that says something on its way to the sensor puts that text first and the value after
+it, while `sensor at 20:31:15` ends in a timestamp, `68,5` is a decimal comma and `62.5 C` ends in a
+unit -- none of those is a reading, so the command should print the bare value. A number outside
+-50..200 Celsius -- the range any real sensor reports -- is that other text rather than a temperature,
+and a command that runs longer than `--sensor-timeout-s` (default 5 s, and never longer than
+`--interval`, since the sensor is read once a poll) is a command that did not answer. Any of these
+reads as `Sensor=?` and never disturbs the wedge detector; a sensor that stays unread for
+`--sensor-unknown-s` (default 60 s) is reported as `SENSOR UNKNOWN` in the status line.
+
+A window with no reading also restarts the overheat timer. When a reading comes back, the `OVERHEAT`
+line is printed again and `--stop-after-s` counts from that reading rather than resuming where it was
+interrupted: a gap in which nothing was measured proves nothing about the heat inside it, so the stop
+is not owed to a clock that ran blind.
 
 - Above `--sensor-warn-c` (default 52) the reading is marked `warm` and one `WARM` line is printed
   when it first enters that band. That is a warning only, no action.
@@ -51,21 +65,36 @@ wedge detector; a sensor that stays unread for `--sensor-unknown-s` (default 60 
   connector cools before the server draws power again. The mark becomes `stopped` and a
   `SENSOR STOP` line reports the outcome; a poll whose signal repeats the same outcome does not
   repeat the line. Without `--stop-server-pid-file` the reading only reports.
-- While the guard holds, the wedge detector reports the wedge but does not run `--restart-command`,
-  since that would undo the stop. Holding is not a latch: it starts with a stop that reached the
-  process, and it lifts on the first poll that shows any one of these, each with a line of its own:
-  the sensor back at `--sensor-critical-c` or below (`SENSOR CLEAR`); the PID in the PID file no
-  longer a live process (`SENSOR STOP LIFTED`), which is what a launcher that restarted the server
-  looks like; or the sensor unread for `--sensor-unknown-s` (`SENSOR UNKNOWN`), since a guard that
-  only a reading can clear would hold a restart forever the moment the sensor itself is what broke.
+- A stop that was carried out leaves two guards on the wedge restart, each with its own reason and
+  its own release. While either holds, the wedge detector reports the wedge but does not run
+  `--restart-command`, since that would undo the stop.
+  - The stop guard says the stopped process is still there to keep down. It lifts on the first poll
+    that shows any one of these, each with a line of its own: the sensor back at
+    `--sensor-critical-c` or below (`SENSOR CLEAR`); the PID in the PID file no longer a live process
+    (`SENSOR STOP LIFTED`), which is what a launcher that restarted the server looks like -- a
+    process the launcher has not reaped yet counts as gone, since a zombie runs nothing and draws no
+    power, and reaping another launcher's child is not this tool's to do; or the sensor unread for
+    `--sensor-unknown-s` (`SENSOR UNKNOWN`), since a guard that only a reading can clear would hold a
+    restart forever the moment the sensor itself is what broke.
+  - The cooling guard says the device is still hot, and only two things lift it: a reading at or
+    below `--sensor-critical-c`, or `--sensor-unknown-s` without a reading. A PID going missing does
+    not lift it -- that is a server back on the hardware the stop was meant to protect -- so while it
+    holds the wedge line says a reading at or below the critical mark is required and
+    `--restart-command` stays unrun. After a thermal stop, the restart waits for the device to cool
+    even once its own process is gone.
 - A stop that could not be carried out does not hold anything: the server is still running, so the
   wedge detector keeps its own rules and the next poll tries the stop again.
 
 The PID file is the launcher's to write; the watchdog never looks a process up by name.
 
 Options that would only show up later as a guard that never acts are rejected at startup, with one
-line naming the flag and exit code 2: `--sensor-warn-c` at or above `--sensor-critical-c`, a negative
-`--stop-after-s`, `--interval` of 0, and `--sensor-timeout-s` longer than `--interval`.
+line naming the flag and exit code 2: `--interval`, `--timeout`, `--stall-seconds`,
+`--max-restarts`, `--restart-window-seconds`, `--restart-timeout-s`, `--sensor-timeout-s` or
+`--sensor-unknown-s` at or below 0; a negative `--grace-seconds` or `--stop-after-s`; and, only when
+`--sensor-command` is given, `--sensor-timeout-s` longer than `--interval`. Without a sensor command
+that last comparison is not made: nothing is read once a poll, so a frequent `--interval` needs no
+extra flag. A `--restart-window-seconds` of 0 is refused because it forgets each restart as soon as it
+is counted, which leaves the restart budget unreachable rather than exhausted.
 
 ```bash
 python3 tools/monitor/watchdog.py --stats-url http://127.0.0.1:8081 \

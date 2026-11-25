@@ -115,6 +115,18 @@ public:
     // Blocks until the background accept loop returns, which happens when stop() is called.
     // Mirrors listen()'s return: true when the loop exited cleanly.
     bool await_startup_listener();
+    // Joins the accept loops whose sockets stop() closed: the startup listener and, with
+    // --stats-port, the pollers' one. Each half is guarded by joinable(), so calling it twice -- or
+    // after listen() has already joined the same threads -- does nothing.
+    //
+    // Call it only after stop(), and only from a thread that is not one of the listeners' own:
+    // joining the thread the caller runs on never returns. stop() keeps its contract of not
+    // blocking and of being callable from any thread, so this is the separate step a caller that
+    // owns something the accept loops read -- the ModelRegistry, for instance -- takes before
+    // destroying it. Without it, a server that never reached listen() leaves those threads running
+    // into a registry that was destroyed first, and the joins in ~HttpServer happen only
+    // afterwards.
+    void drain_listeners();
 
     [[nodiscard]] const std::string& public_model_id() const noexcept { return public_model_id_; }
 

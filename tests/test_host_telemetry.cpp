@@ -107,6 +107,23 @@ int main() {
     failures += check(!impossible.sample().cpu_utilization_percent.has_value(),
                       "a CPU figure above 100 was reported anyway");
 
+    // A stat file whose first line names one core -- "cpu0 50525 ..." -- is not the aggregate line.
+    // The blank of the scanf format matches no blank at all, so such a line reads as "cpu" followed
+    // by
+    // a zero: every counter one field to the right, and a percentage computed from shifted numbers.
+    // The pair of reads here is what catches it: the per-core line first, then the aggregate one,
+    // so
+    // the shifted pair would be the earlier of the two and a figure would come out.
+    const std::filesystem::path percore = scratch("percore");
+    copy_tree(fixtures / "plausible", percore);
+    swap_counter(percore, fixtures / "percore/stat", "stat");
+    ninfer::HostTelemetry core_only(percore.string());
+    failures += check(!core_only.sample().cpu_utilization_percent.has_value(),
+                      "a stat file whose first line names one core gave a CPU figure");
+    swap_counter(percore, fixtures / "rising/stat", "stat");
+    failures += check(!core_only.sample().cpu_utilization_percent.has_value(),
+                      "the per-core line still fed a percentage of shifted counters");
+
     // MemAvailable is the field that says how much RAM is still usable. A meminfo without it -- an
     // old kernel, a truncated read -- leaves the memory pair empty rather than substituting MemFree,
     // which would call a cache-heavy machine nearly full.
@@ -114,6 +131,16 @@ int main() {
     const ninfer::HostTelemetrySample partial = no_available.sample();
     failures += check(!partial.memory_used_bytes.has_value() && !partial.memory_total_bytes.has_value(),
                       "a meminfo without MemAvailable still gave a memory figure");
+
+    // A meminfo that claims more is available than the machine has -- counters read across a memory
+    // hotplug, a corrupt file -- has no difference to give: "used" is total minus available, and
+    // subtracting here would wrap around into a huge figure a panel would draw as an overfull
+    // machine.
+    ninfer::HostTelemetry inflated((fixtures / "impossible_meminfo").string());
+    const ninfer::HostTelemetrySample overclaimed = inflated.sample();
+    failures += check(!overclaimed.memory_used_bytes.has_value() &&
+                          !overclaimed.memory_total_bytes.has_value(),
+                      "a meminfo with MemAvailable above MemTotal still gave a memory figure");
 
     // Garbage is answered the same way: nothing parsed is nothing reported, not a zero that a panel
     // would draw as an idle machine.
@@ -124,8 +151,17 @@ int main() {
     failures += check(!junk.memory_used_bytes.has_value() && !junk.memory_total_bytes.has_value(),
                       "a meminfo file of garbage produced a memory figure");
 
+    // A procfs tree that is not there at all -- a container without /proc mounted, a proc_root that
+    // names nothing -- is an empty snapshot, not a zero-filled one and not a failure of the call.
+    ninfer::HostTelemetry nowhere((fixtures / "absent").string());
+    const ninfer::HostTelemetrySample blank = nowhere.sample();
+    failures += check(!blank.cpu_utilization_percent.has_value() &&
+                          !blank.memory_used_bytes.has_value() &&
+                          !blank.memory_total_bytes.has_value(),
+                      "a procfs tree that does not exist still gave a reading");
+
     std::error_code ignored;
-    for (const std::filesystem::path& dir : {rising, backwards, nonsense}) {
+    for (const std::filesystem::path& dir : {rising, backwards, nonsense, percore}) {
         std::filesystem::remove_all(dir, ignored);
     }
 

@@ -4,6 +4,7 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const DASH = "—";
   const KEY_STORAGE = "ninfer.monitor.key";
+  // A fixed rate by design: the inFlight guard in poll() keeps one tick in the air, so no backoff.
   const POLL_MS = 1000;
   const FETCH_TIMEOUT_MS = 5000;
   const REACH_LIMIT = 3;
@@ -22,7 +23,8 @@
     degraded: ["stale", "Server degraded"],
     stale: ["stale", "Last good data"],
     auth: ["stale", "Needs API key"],
-    offline: ["down", "Server not reachable"]
+    offline: ["down", "Server not reachable"],
+    broken: ["down", "Dashboard cannot draw"]
   };
 
   const found = new Map();
@@ -715,33 +717,59 @@
 
   // A wedged server answers nothing rather than answering slowly, and fetch has no timeout of its
   // own: without a deadline the poll below never settles, and the page stops drawing at all instead
-  // of saying the server is gone. One deadline covers both the headers and the body.
+  // of saying the server is gone. One deadline covers both the headers and the body, so it is armed
+  // before the request and cancelled after the reading, not after the headers. AbortSignal.timeout
+  // owns that deadline where the browser ships it; where it does not, an AbortController and a timer
+  // of ours are the same deadline. The signal is built inside the try: calling a method the browser
+  // never shipped throws right there, and a page that cannot arm a deadline has no more to report
+  // than a server it cannot reach.
   async function requestJson(route) {
-    const deadline = AbortSignal.timeout(FETCH_TIMEOUT_MS);
-    let response;
+    let deadline = null;
+    let armed = 0;
     try {
-      response = await fetch(route, {headers: authHeaders(), cache: "no-store", signal: deadline});
-    } catch (cause) {
-      // A refused connection, a TimeoutError off the deadline and an AbortError are the same failure
-      // here: no reading, which is what the offline banner already says.
-      return {state: "offline"};
+      let response;
+      try {
+        if (typeof AbortSignal.timeout === "function") {
+          deadline = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+        } else {
+          const controller = new AbortController();
+          armed = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+          deadline = controller.signal;
+        }
+        response = await fetch(route, {headers: authHeaders(), cache: "no-store", signal: deadline});
+      } catch (cause) {
+        // A refused connection, a TimeoutError off the deadline and an AbortError are the same failure
+        // here: no reading, which is what the offline banner already says. A browser that shipped
+        // neither AbortSignal.timeout nor AbortController throws while the deadline is being armed,
+        // and it gets the same answer: a page with no way to bound a reading cannot tell a wedged
+        // server from a live one, so it says the server is gone.
+        return {state: "offline"};
+      }
+      if (response.status === 401 || response.status === 403) return {state: "auth"};
+      let body = null;
+      try {
+        body = await response.json();
+      } catch (cause) {
+        // Headers arrived and the body stopped: only the deadline can tell that from a body that came
+        // in broken, and half a reading is no more a reading than a refused connection is.
+        if (deadline.aborted) return {state: "offline"};
+        body = null;
+      }
+      if (!response.ok) return {state: "busy", status: response.status, value: body};
+      if (body === null) return {state: "busy", status: response.status, value: null};
+      return {state: "ok", value: body};
+    } finally {
+      // A timer nobody cancels outlives the reading it was armed for; AbortSignal.timeout's own
+      // deadline needs no cancelling, which is why it is preferred where it exists.
+      if (armed !== 0) window.clearTimeout(armed);
     }
-    if (response.status === 401 || response.status === 403) return {state: "auth"};
-    let body = null;
-    try {
-      body = await response.json();
-    } catch (cause) {
-      // Headers arrived and the body stopped: only the deadline can tell that from a body that came
-      // in broken, and half a reading is no more a reading than a refused connection is.
-      if (deadline.aborted) return {state: "offline"};
-      body = null;
-    }
-    if (!response.ok) return {state: "busy", status: response.status, value: body};
-    if (body === null) return {state: "busy", status: response.status, value: null};
-    return {state: "ok", value: body};
   }
 
+  // How many ticks in a row the server could not be read, and how many in a row this page could
+  // not draw what it read. Kept apart on purpose: one says the server is gone, the other says this
+  // page is broken, and a healthy answer from a server does not excuse the second.
   let failures = 0;
+  let drawing = 0;
   let lastHealth = null;
   let lastStats = null;
   let timer = 0;
@@ -749,6 +777,9 @@
 
   function stateOf(healthResult, statsResult) {
     if (statsResult.state === "auth" || healthResult.state === "auth") return "auth";
+    // A page that has failed to draw the same reading three ticks running is as useless in front of
+    // somebody as a server that stopped answering, and it says so rather than sitting there green.
+    if (drawing >= REACH_LIMIT) return "broken";
     if (failures >= REACH_LIMIT) return "offline";
     const healthStatus = textAt(healthResult.value, "status") || textAt(lastHealth, "status");
     if (healthStatus === "unavailable") return "unavailable";
@@ -783,6 +814,10 @@
     renderHost(stats);
     renderPressure(stats);
     renderRequests(stats);
+    // Only a tick that got every panel on the page has proved the drawing works, so this is
+    // the one place the counter clears: anywhere earlier, a page that throws in a helper on every
+    // tick would still call itself healthy.
+    drawing = 0;
   }
 
   function plan() {
@@ -804,10 +839,19 @@
     inFlight = true;
     try {
       await tick();
+    } catch (cause) {
+      // A throw out of a render helper is this page failing, not the server going away, so it
+      // feeds the drawing counter and not the reach one: the pill reads "Dashboard cannot draw"
+      // once REACH_LIMIT ticks running have thrown, and tick() clears the counter only after it
+      // drew every panel. A helper that dies leaves its panel half-drawn until a tick gets past it.
+      drawing += 1;
     } finally {
+      // Re-armed from the finally rather than after the try: plan() past the try is a loop that ends
+      // for good the first time a tick throws, and a page frozen on a dash reports nothing at all.
+      // A broken draw is exactly that throw, so the polling outlives it and the pill tells.
       inFlight = false;
+      plan();
     }
-    plan();
   }
 
   function saveKey() {

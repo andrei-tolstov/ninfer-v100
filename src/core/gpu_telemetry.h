@@ -44,6 +44,21 @@ struct DeviceTelemetry {
 // device out of the pool.
 [[nodiscard]] bool bus_ids_match(std::string_view cuda_bus_id, std::string_view nvml_bus_id) noexcept;
 
+// One NVML slot: the device handle the driver answers for, and the wide bus id it prints for it.
+// The handle is an opaque token to this code, so a test can name a slot with a token of its own.
+struct NvmlSlot {
+    void* device = nullptr;
+    std::string bus_id;
+};
+
+// The slot whose bus id names the same PCI slot as cuda_bus_id, or nullptr when none does -- the
+// first such slot when two spell one slot, since a card cannot be in two NVML slots at once. This
+// is
+// the whole CUDA-to-NVML pairing decision, with no driver and no CUDA call inside it, which is what
+// lets the pairing be tested on a host with neither.
+[[nodiscard]] void* match_slot(std::span<const NvmlSlot> slots,
+                               std::string_view cuda_bus_id) noexcept;
+
 // One NVML session over the devices a process runs on. Handles resolve once, in the constructor,
 // by matching each CUDA device's PCI bus id against the devices NVML enumerates, so the CUDA order
 // the Engine chose stays the order reported and a sample costs nothing but NVML calls. A repeated

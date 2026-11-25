@@ -896,24 +896,27 @@ bool accepts_gzip(const httplib::Request& req) noexcept {
     return req.get_header_value("Accept-Encoding").find("gzip") != std::string::npos;
 }
 
-// How a compiled-in static file is answered. The revalidation headers go on before the 304 is chosen,
-// not after: a conditional response has to carry the tag, the rule that says to ask again, and the
-// Vary that says this tag belongs to one encoding, or the client's cache cannot tell a fresh answer
-// from a stale one.
+// How a compiled-in static file is answered. The revalidation headers go on before the 304 is
+// chosen, not after: a conditional response has to carry the tag, the rule that says to ask again,
+// and the Vary that says this tag belongs to one encoding, or the client's cache cannot tell a
+// fresh answer from a stale one. Content-Encoding is the exception and goes on with the body it
+// describes: a 304 has no body and RFC 9110 8.4.1 forbids the header on it -- a cache that merged
+// it into the entry it keeps would hand the next reader compressed bytes for what it believes is
+// the plain representation.
 void write_static_asset(const httplib::Request& req, httplib::Response& res,
                         const WebUiAsset& asset) {
     res.set_header("Cache-Control", "no-cache");
     res.set_header("ETag", std::string(asset.etag));
     res.set_header("Vary", "Accept-Encoding");
-    if (!asset.encoding.empty()) {
-        res.set_header("Content-Encoding", std::string(asset.encoding));
-    }
     if (if_none_match_covers(req, asset.etag)) {
         res.status = httplib::StatusCode::NotModified_304;
         return;
     }
     res.set_content(reinterpret_cast<const char*>(asset.bytes.data()), asset.bytes.size(),
                     std::string(asset.content_type));
+    if (!asset.encoding.empty()) {
+        res.set_header("Content-Encoding", std::string(asset.encoding));
+    }
 }
 
 bool HttpServer::webui_enabled() const noexcept {
@@ -1781,6 +1784,15 @@ void HttpServer::stop() {
             [](const std::string&, GenerationService& service) { service.stop(); });
         registry_->stop();
     }
+}
+
+// The waiting half of the shutdown stop() starts. Both joins test joinable() first, so this is a
+// no-op once the loops are gone -- from here, from listen(), or from the destructor. A caller that
+// owns what the loops read has to take this step itself: ~HttpServer runs only after the objects
+// declared before it are destroyed, which is too late for a registry the accept loop dereferences.
+void HttpServer::drain_listeners() {
+    await_startup_listener();
+    stop_stats_listener();
 }
 
 HttpServer::~HttpServer() {

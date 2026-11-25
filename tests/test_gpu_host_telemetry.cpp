@@ -1,6 +1,7 @@
 #include "core/gpu_telemetry.h"
 #include "core/host_telemetry.h"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <iostream>
@@ -26,6 +27,23 @@ bool plausible(const ninfer::DeviceTelemetry& device) {
         return false;
     }
     if (device.power_watts && (*device.power_watts < 0.0 || *device.power_watts > 2000.0)) {
+        return false;
+    }
+    // The enforced limit is what the watts are a share of: zero or negative means the driver
+    // answered
+    // with nothing, and a value past any board's ceiling means the units are wrong.
+    if (device.power_limit_watts &&
+        (*device.power_limit_watts <= 0.0 || *device.power_limit_watts > 2000.0)) {
+        return false;
+    }
+    // Drawing past the enforced limit happens -- a transient spike the driver still reports -- but
+    // not
+    // by a factor: power read in milliwatts and the limit in watts would be off by 1000 here.
+    if (device.power_watts && device.power_limit_watts &&
+        *device.power_watts > *device.power_limit_watts * 1.25) {
+        return false;
+    }
+    if (device.sm_clock_mhz && (*device.sm_clock_mhz < 0 || *device.sm_clock_mhz > 5000)) {
         return false;
     }
     if (device.energy_joules && *device.energy_joules < 0.0) { return false; }
@@ -79,6 +97,34 @@ int main() {
                       "an id without a function matched a complete one");
     failures += check(!ninfer::bus_ids_match("0000:3b:00.0", "nonsense"),
                       "a word matched a bus id");
+
+    // The pairing resolve() does, tested on its own: match_slot takes the slots and one CUDA bus
+    // id, so
+    // the rules above hold once the comparison is inside the slot walk. The handles are tokens this
+    // test makes up -- only their identity matters, and the list is deliberately in the other order
+    // from the CUDA ids asked for, because the NVML order is not the CUDA order.
+    const ninfer::NvmlSlot card_a{reinterpret_cast<void*>(1), "00000000:3B:00.0"};
+    const ninfer::NvmlSlot card_b{reinterpret_cast<void*>(2), "00000000:3C:00.0"};
+    const std::array<ninfer::NvmlSlot, 2> slots{card_b, card_a};
+    failures += check(ninfer::match_slot(slots, "0000:3b:00.0") == card_a.device,
+                      "the narrow lower-case spelling of a slot did not find its own device");
+    failures += check(ninfer::match_slot(slots, "0000:3c:00.0") == card_b.device,
+                      "a device found through the slot walk in the other order");
+    failures += check(ninfer::match_slot(slots, "0000:3d:00.0") == nullptr,
+                      "a bus id of no slot in the list matched anyway");
+    failures += check(ninfer::match_slot(slots, "") == nullptr,
+                      "the empty bus id a failed CUDA read leaves behind matched a slot");
+    failures += check(ninfer::match_slot({}, "0000:3b:00.0") == nullptr,
+                      "a host that enumerates no NVML slot still paired a CUDA index");
+    // Two slots printing one bus id -- a driver that reports a card twice -- pair with the first,
+    // so
+    // the pairing does not move between runs.
+    const std::array<ninfer::NvmlSlot, 2> twins{
+        ninfer::NvmlSlot{reinterpret_cast<void*>(3), "00000000:3B:00.0"},
+        ninfer::NvmlSlot{reinterpret_cast<void*>(4), "00000000:3B:00.0"},
+    };
+    failures += check(ninfer::match_slot(twins, "0000:3b:00.0") == twins[0].device,
+                      "two slots spelling one bus id paired with a slot that moved");
 
     // The order the Engine chose is the order reported, and a device the driver refuses keeps its
     // slot: a panel has to be able to say which one is missing rather than show one fewer card.

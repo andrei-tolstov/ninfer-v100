@@ -22,6 +22,11 @@ bool read_cpu_totals(const std::string& path, std::uint64_t& busy, std::uint64_t
     std::fclose(file);
     if (!parsed) { return false; }
 
+    // "cpu" and the first counter have to be separated. A blank in a scanf format matches no blank
+    // at all, so without this the per-core line "cpu0 50525 ..." parses as the aggregate one: the
+    // core number read as the user ticks and every counter shifted one field to the right.
+    if (std::strncmp(line.data(), "cpu ", 4) != 0) { return false; }
+
     unsigned long long values[10] = {};
     const int counts              = std::sscanf(line.data(),
                                                "cpu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",

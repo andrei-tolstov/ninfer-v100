@@ -5,9 +5,11 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -40,6 +42,58 @@ std::size_t header_lines(const std::string& body, std::string_view header) {
         at = body.find(header, at + 1);
     }
     return found;
+}
+
+// The scrape as one entry per exposition line, so the shape a parser reads can be checked next to
+// the values it parses.
+std::vector<std::string> body_lines(const std::string& body) {
+    std::istringstream lines(body);
+    std::vector<std::string> out;
+    std::string line;
+    while (std::getline(lines, line)) { out.push_back(line); }
+    return out;
+}
+
+// The family a sample line belongs to: its metric name, up to the label set or the separating
+// space.
+std::string sample_family(const std::string& line) {
+    const std::size_t end = line.find_first_of("{ ");
+    return end == std::string::npos ? line : line.substr(0, end);
+}
+
+// What a Prometheus 0.0.4 parser would refuse about this body. One metric family is one block of
+// samples, opened by that family's own "# TYPE" line: a family that turns up in two blocks -- what
+// looping the devices outside the families does, splitting each family once per card -- and a
+// sample ahead of the line that describes it, both stop the whole scrape rather than losing one
+// series.
+// Everything else the format tolerates: a HELP line, blank lines, and the families in any order.
+std::vector<std::string> family_block_defects(const std::string& body) {
+    std::vector<std::string> defects;
+    const std::vector<std::string> lines = body_lines(body);
+    std::map<std::string, std::size_t> type_line;
+    std::set<std::string> blocks_closed;
+    std::string current;
+    for (std::size_t at = 0; at < lines.size(); ++at) {
+        const std::string& line = lines[at];
+        if (line.empty()) { continue; }
+        if (line[0] == '#') {
+            if (line.rfind("# TYPE ", 0) == 0) {
+                const std::size_t space = line.find(' ', 7);
+                if (space != std::string::npos) { type_line[line.substr(7, space - 7)] = at; }
+            }
+            continue;
+        }
+        const std::string family = sample_family(line);
+        if (family == current) { continue; }
+        if (!current.empty()) { blocks_closed.insert(current); }
+        current = family;
+        if (blocks_closed.count(family) != 0) { defects.push_back(family + " is in two blocks"); }
+        const auto header = type_line.find(family);
+        if (header == type_line.end() || header->second > at) {
+            defects.push_back(family + " has a sample before its own # TYPE line");
+        }
+    }
+    return defects;
 }
 
 } // namespace
@@ -197,6 +251,39 @@ int main() {
                           body.find("ninfer:gpu_energy_joules{") == std::string::npos &&
                           at("ninfer:gpu_energy_joules_total{gpu=\"0\"}") == 1234567.0,
                       "the energy family is not one counter named ninfer:gpu_energy_joules_total");
+
+    // Two cards the driver answers about. The text format groups by metric family, so the devices
+    // are the inner loop and each family stays one block. With the devices outermost, every GPU
+    // family is written once per card and the scrape of a two-card host is a parse error rather
+    // than a dashboard.
+    ninfer::DeviceTelemetry second   = live;
+    second.index                     = 1;
+    second.name                      = "second card";
+    second.utilization_percent       = 24.0;
+    second.memory_used_bytes         = 4000000000ULL;
+    second.memory_total_bytes        = 24900000000ULL;
+    second.temperature_celsius       = 41.0;
+    second.power_watts               = 88.25;
+    second.power_limit_watts         = 450.0;
+    second.energy_joules             = 987654.0;
+    second.pcie_link_generation      = 3;
+    second.pcie_link_width           = 8;
+    second.sm_clock_mhz              = 900;
+    MonitorFacts two_cards = monitor;
+    two_cards.devices                = {live, second};
+    const std::string pair = metrics.render(capacity, sample, two_cards);
+    const auto pair_values           = samples(pair);
+    failures += check(pair_values.at("ninfer:gpu_utilization_percent{gpu=\"1\"}") == 24.0 &&
+                          pair_values.at("ninfer:gpu_sm_clock_megahertz{gpu=\"1\"}") == 900.0,
+                      "the second card did not reach the scrape");
+    failures += check(header_lines(pair, "# TYPE ninfer:gpu_utilization_percent ") == 1 &&
+                          header_lines(pair, "# TYPE ninfer:gpu_temperature_celsius ") == 1,
+                      "one device family was described twice in one scrape");
+    const std::vector<std::string> defects = family_block_defects(pair);
+    for (const std::string& defect : defects) { std::cerr << "scrape shape: " << defect << '\n'; }
+    failures += check(defects.empty(),
+                      "a metric family is not one block opened by its own # TYPE line");
+
     // Names move with the card and are not a fixed set: they belong on /stats, never in a label.
     failures += check(body.find("RTX") == std::string::npos &&
                           body.find("name=") == std::string::npos,
