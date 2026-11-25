@@ -50,7 +50,10 @@ main{padding:16px 20px 40px;max-width:1400px;margin:0 auto}
 .tile-v{font-size:22px;font-weight:650;margin:4px 0 0;font-variant-numeric:tabular-nums}
 .tile-s{color:var(--muted);font-size:11px;margin:2px 0 0;min-height:14px}
 
-.spark{width:100%;height:34px;margin-top:8px;display:block}
+/* The class names two boxes: the div a tile keeps in its flow, and the drawing that goes into it.
+   One rule sized both, so the container was pinned to the drawing's height while the drawing carried
+   its own 8 px margin inside that height. Size the drawing; the container only holds its place. */
+svg.spark{width:100%;height:34px;margin-top:8px;display:block}
 .spark-base{stroke:var(--grid);stroke-width:1}
 .spark-line{fill:none;stroke-width:1.6;vector-effect:non-scaling-stroke;
   stroke-linecap:round;stroke-linejoin:round}
@@ -116,7 +119,7 @@ main{padding:16px 20px 40px;max-width:1400px;margin:0 auto}
 .gpu-sparks{display:grid;grid-template-columns:repeat(auto-fit,minmax(86px,1fr));gap:8px;
   margin-top:8px}
 .spark-mini{min-width:0}
-.spark-mini .spark{height:26px;margin-top:0}
+.spark-mini svg.spark{height:26px;margin-top:0}
 .spark-caption{display:block;color:var(--muted);font-size:10px;text-transform:uppercase;
   letter-spacing:.04em}
 

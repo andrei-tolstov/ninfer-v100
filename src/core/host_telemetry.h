@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 
 namespace ninfer {
 
@@ -18,14 +19,22 @@ struct HostTelemetrySample {
     std::optional<std::uint64_t> memory_total_bytes;
 };
 
-// CPU utilization is a delta between two reads of /proc/stat, so the first sample has no CPU figure
-// to give: there is no interval to measure yet. Keep one instance and call sample() from one thread.
+// CPU utilization is a delta between two reads of the aggregate cpu line, so the first sample has
+// no CPU figure to give: there is no interval to measure yet. Neither has a delta that runs
+// backwards, and a percentage that would land outside 0..100 is left out rather than squeezed into
+// it. Keep one instance and call sample() from one thread.
+//
+// proc_root is the tree those counters are read from, /proc on the machine that runs the server. A
+// captured copy is what the tests read, so a tick pair the test chose can be handed to the parser
+// instead of whatever the host's procfs happens to say between two samples.
 class HostTelemetry {
 public:
-    HostTelemetry();
+    explicit HostTelemetry(std::string proc_root = "/proc");
     [[nodiscard]] HostTelemetrySample sample();
 
 private:
+    std::string proc_root_;
+
     std::uint64_t previous_busy_ticks_  = 0;
     std::uint64_t previous_total_ticks_ = 0;
     bool have_previous_                 = false;

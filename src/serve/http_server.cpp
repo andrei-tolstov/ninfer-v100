@@ -6,6 +6,7 @@
 #include "serve/console_log.h"
 #include "serve/http_transport.h"
 #include "serve/mcp_proxy.h"
+#include "serve/monitor_routes.h"
 #include "serve/openai_common.h"
 #include "serve/request_log.h"
 #include "serve/webui.h"
@@ -30,11 +31,6 @@ constexpr std::string_view kCorsAllowedHeaders =
 
 // API routes keep their own 404s. Every other GET path belongs to the WebUI, whose client-side
 // router owns paths the server has no file for.
-// The monitor page and its files. The name has to be one the build compiled in (webui.h), so this
-// is only the shape that says which handler answers; there is no file below it to resolve.
-bool is_monitor_path(std::string_view path) {
-    return path == "/monitor" || (path.size() > 9 && path.starts_with("/monitor/"));
-}
 
 // When a request finished, in seconds since the epoch: the page turns this into an age against the
 // server's own clock, which is the clock that produced it.
@@ -853,14 +849,57 @@ void HttpServer::register_routes() {
 
 namespace {
 
+// The opaque value inside an entity tag. W/"x" and "x" name the same content, and a conditional GET
+// compares values rather than the weak-or-strong flag (RFC 9110 8.8.3.2), so a weak tag revalidates
+// the strong one it quotes. Anything that is not a quoted string names no representation and gets no
+// value: that is what keeps a malformed header, and a tag this server never sent, from answering 304.
+[[nodiscard]] std::string_view entity_tag_value(std::string_view tag) noexcept {
+    if (tag.size() > 2 && tag[0] == 'W' && tag[1] == '/') { tag.remove_prefix(2); }
+    if (tag.size() < 2 || tag.front() != '"' || tag.back() != '"') { return {}; }
+    return tag.substr(1, tag.size() - 2);
+}
+
+// A list element of a header value, without the optional whitespace RFC 9110 allows around it.
+[[nodiscard]] std::string_view trimmed_list_element(std::string_view text) noexcept {
+    constexpr std::string_view kBlanks = " \t";
+    const std::size_t begin = text.find_first_not_of(kBlanks);
+    if (begin == std::string_view::npos) { return {}; }
+    return text.substr(begin, text.find_last_not_of(kBlanks) - begin + 1);
+}
+
+// Whether the request's If-None-Match covers `etag`. The header is a comma-separated list of entity
+// tags, or the single "*". Comparing the whole header against our own tag string -- what this did --
+// answers 200 with the whole file to the clients that revalidate the way browsers and proxies do: the
+// tag re-stored behind a weak flag by something that recompressed it, and several tags in one request
+// because the page pulls its css and js from the same origin. Those are the requests no-cache is there
+// to make cheap, and RFC 9110 8.8.3.2 makes the comparison weak in both cases.
+[[nodiscard]] bool if_none_match_covers(const httplib::Request& req, std::string_view etag) {
+    const std::string header = req.get_header_value("If-None-Match");
+    if (header.empty()) { return false; }
+    const std::string_view wanted = entity_tag_value(etag);
+    std::string_view rest = header;
+    for (;;) {
+        const std::size_t comma = rest.find(',');
+        const std::string_view element = trimmed_list_element(rest.substr(0, comma));
+        if (element == "*") { return true; }
+        const std::string_view tag = entity_tag_value(element);
+        if (!tag.empty() && tag == wanted) { return true; }
+        if (comma == std::string_view::npos) { return false; }
+        rest.remove_prefix(comma + 1);
+    }
+}
+
+} // namespace
+
 // Whether this client takes a precompressed copy.
-bool accepts_gzip(const httplib::Request& req) {
+bool accepts_gzip(const httplib::Request& req) noexcept {
     return req.get_header_value("Accept-Encoding").find("gzip") != std::string::npos;
 }
 
-// How a compiled-in static file is answered: revalidated by ETag rather than refetched, and the
-// gzip copy when the build has one and the client takes it. The WebUI and the monitor page share
-// these rules because they are the same kind of file.
+// How a compiled-in static file is answered. The revalidation headers go on before the 304 is chosen,
+// not after: a conditional response has to carry the tag, the rule that says to ask again, and the
+// Vary that says this tag belongs to one encoding, or the client's cache cannot tell a fresh answer
+// from a stale one.
 void write_static_asset(const httplib::Request& req, httplib::Response& res,
                         const WebUiAsset& asset) {
     res.set_header("Cache-Control", "no-cache");
@@ -869,15 +908,13 @@ void write_static_asset(const httplib::Request& req, httplib::Response& res,
     if (!asset.encoding.empty()) {
         res.set_header("Content-Encoding", std::string(asset.encoding));
     }
-    if (req.get_header_value("If-None-Match") == asset.etag) {
-        res.status = 304;
+    if (if_none_match_covers(req, asset.etag)) {
+        res.status = httplib::StatusCode::NotModified_304;
         return;
     }
     res.set_content(reinterpret_cast<const char*>(asset.bytes.data()), asset.bytes.size(),
                     std::string(asset.content_type));
 }
-
-} // namespace
 
 bool HttpServer::webui_enabled() const noexcept {
     return options_.enable_webui && !webui_assets().empty();
@@ -900,39 +937,8 @@ void HttpServer::handle_webui(const httplib::Request& req, httplib::Response& re
     write_static_asset(req, res, *asset);
 }
 
-// GET /monitor. The page is compiled into every build, so a missing page means a tree without
-// src/serve/monitor_web -- a broken build, not a configuration the operator chose.
-void HttpServer::handle_monitor(const httplib::Request& req, httplib::Response& res) const {
-    const WebUiAsset* page = find_monitor_asset("monitor.html", accepts_gzip(req));
-    if (page == nullptr) {
-        res.status = 404;
-        return;
-    }
-    write_static_asset(req, res, *page);
-}
-
-// GET /monitor/<file>. The route's pattern is what keeps a slash and a dot-dot out of the name; the
-// name then has to be one that was compiled in, so there is no path here to resolve.
-void HttpServer::handle_monitor_asset(const httplib::Request& req,
-                                      httplib::Response& res) const {
-    const std::string name  = req.matches.size() > 1 ? std::string(req.matches[1]) : std::string();
-    const WebUiAsset* asset = find_monitor_asset(name, accepts_gzip(req));
-    if (asset == nullptr) {
-        res.status = 404;
-        return;
-    }
-    write_static_asset(req, res, *asset);
-}
-
-void HttpServer::register_monitor_routes(httplib::Server& listener) {
-    listener.Get("/monitor", [this](const httplib::Request& req, httplib::Response& res) {
-        handle_monitor(req, res);
-    });
-    listener.Get(R"(/monitor/([A-Za-z0-9._-]+))",
-                 [this](const httplib::Request& req, httplib::Response& res) {
-                     handle_monitor_asset(req, res);
-                 });
-}
+// GET /monitor and its files answer through register_monitor_routes (monitor_routes.h); this
+// listener and the pollers' one both register it, so the page is the same answer on either port.
 
 // llama.cpp-shaped slot listing: one entry per private context-cache catalog cell. A cell an
 // active request will publish into reports that request's prompt and reused tokens; a retained
@@ -1118,7 +1124,17 @@ void HttpServer::handle_stats(const httplib::Request& req, httplib::Response& re
 // dashboard connections, Prometheus scrapes and the watchdog never queue behind each other or the
 // generation request pool. It applies the same readiness and API-key rules as the main listener.
 void HttpServer::register_stats_routes() {
-    stats_server_.new_task_queue = [] { return new httplib::ThreadPool(4, 16, 64); };
+    // One worker of cpp-httplib's pool is held for a connection's whole life, including the idle
+    // keep-alive window between its requests, and the pool grows only one dynamic worker at a time,
+    // and only when a job arrives while every worker is busy and the total is still under the maximum
+    // (httplib.h:11666-11678, ThreadPool::enqueue). The base workers never retire. What the same port
+    // advertises is what holds them: Keep-Alive: timeout=5, max=100, so a poller's socket stays open
+    // five idle seconds and is reused for a hundred requests before the client reconnects. Three open
+    // monitor tabs therefore hold about six sockets each -- the per-origin connection limit every
+    // browser enforces -- before Prometheus and the watchdog have asked for anything, and 4 base plus
+    // 12 dynamic workers was all the old ceiling allowed those sockets to occupy. The 64 queued
+    // requests stay: they bound the backlog, not the number of live connections.
+    stats_server_.new_task_queue = [] { return new httplib::ThreadPool(4, 32, 64); };
     stats_server_.set_socket_options(configure_http_server_socket);
     stats_server_.set_pre_routing_handler(
         [this](const httplib::Request& req, httplib::Response& res) {
@@ -1725,11 +1741,22 @@ bool HttpServer::listen() {
         stop_engine_watch();
         stop_stats_listener();
         stop_stats_reporter();
+        // The accept loop is over, so the monitor's sampler has nothing left to describe and it stops
+        // here rather than waiting for the destructor. main.cpp constructs this server before the
+        // registry, so the registry is destroyed first; a tick still running then asks services that
+        // no longer exist for their counters. listen() returns without stop() ever having been called
+        // -- the engine watch stops only the accept loop and main() exits 2 -- and that is exactly the
+        // path this closes.
+        if (telemetry_) { telemetry_->stop(); }
         return result;
     } catch (...) {
         stop_engine_watch();
         stop_stats_listener();
         stop_stats_reporter();
+        // The same reason as on the normal path, and this one is not optional: whatever unwinds next
+        // takes the registry with it, while the sampler's thread is a member of this object and outlives
+        // the exception.
+        if (telemetry_) { telemetry_->stop(); }
         // Stop and join the startup listener before this exception unwinds past us. attach() has
         // already run by the time listen() can be called, so that thread is live against
         // registry_; the caller (main.cpp) destroys the attached registry, constructed after this
@@ -1763,6 +1790,11 @@ HttpServer::~HttpServer() {
         startup_listener_.join();
     }
     stop_stats_reporter();
+    // A server that never reached listen() -- the Engine threw while loading weights, most likely --
+    // has a sampler that attach() started and nothing else that would ever stop it. ~ServeTelemetry
+    // joins that thread, but it runs after the members the tick reads are gone, so the stop belongs
+    // here, while the object still owns them.
+    if (telemetry_) { telemetry_->stop(); }
 }
 
 } // namespace ninfer::serve

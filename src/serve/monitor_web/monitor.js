@@ -5,6 +5,7 @@
   const DASH = "—";
   const KEY_STORAGE = "ninfer.monitor.key";
   const POLL_MS = 1000;
+  const FETCH_TIMEOUT_MS = 5000;
   const REACH_LIMIT = 3;
   const RECENT_LIMIT = 24;
   const SPARK_SAMPLES = 300;
@@ -116,9 +117,19 @@
     if (minutes > 0) return minutes + " m " + (total % 60) + " s";
     return (total % 60) + " s";
   }
-  function timeText(unixSeconds) {
+  // A bare clock time reads as "today" in a table of recent work, so anything older than the newest
+  // sample by more than a day carries its date too. Both sides come from the server's clock: the
+  // browser's is not in the snapshot and a laptop with a wrong clock would mislabel the row.
+  function timeText(unixSeconds, newestSample) {
     if (!isNum(unixSeconds)) return DASH;
-    return new Date(unixSeconds * 1000).toLocaleTimeString("en-GB", {hour12: false});
+    const when = new Date(unixSeconds * 1000);
+    if (isNum(newestSample) && newestSample - unixSeconds > 86400) {
+      return when.toLocaleString("en-GB", {
+        day: "2-digit", month: "short",
+        hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
+      });
+    }
+    return when.toLocaleTimeString("en-GB", {hour12: false});
   }
 
   function el(tag, className, text) {
@@ -290,18 +301,25 @@
       label.textContent = axisLabel((high * i) / 4);
       svg.appendChild(label);
     }
+    // The sampler wakes once a second but is not a metronome: the gap between samples drifts past a
+    // second, so 300 samples cover more than 300 s. Every label below says where a sample really is,
+    // read from history's own timestamps, instead of counting points and calling each one a second.
+    const newest = lastNumber(times);
     const step = tickStep(samples);
-    for (let ago = 0; ago <= samples; ago += step) {
-      if (ago > 0 && ago >= samples) break;
-      const x = samples > 1 ? left + plotW * (1 - ago / (samples - 1)) : left + plotW;
+    for (let back = 0; back <= samples; back += step) {
+      if (back > 0 && back >= samples) break;
+      const x = samples > 1 ? left + plotW * (1 - back / (samples - 1)) : left + plotW;
       svg.appendChild(svgNode("line", {
         x1: x, y1: top, x2: x, y2: top + plotH, class: "grid-line"
       }));
       const label = svgNode("text", {
         x: x, y: top + plotH + 18,
-        "text-anchor": ago === 0 ? "end" : "middle", class: "axis-text"
+        "text-anchor": back === 0 ? "end" : "middle", class: "axis-text"
       });
-      label.textContent = ago === 0 ? "now" : ago + " s";
+      const sample = numberAt(times, samples - 1 - back);
+      label.textContent = back === 0 || newest === null || sample === null
+        ? (back === 0 ? "now" : DASH)
+        : Math.round(newest - sample) + " s";
       svg.appendChild(label);
     }
     svg.appendChild(svgNode("line", {x1: left, y1: top, x2: left, y2: top + plotH, class: "axis-line"}));
@@ -318,9 +336,14 @@
     }
     host.appendChild(svg);
 
-    const interval = numberAt(history, "interval_seconds");
-    const span = Math.round(samples * (isNum(interval) ? interval : 1));
-    put("chart-caption", span + " s of history, one sample a second");
+    // The caption states the window the plot really covers. Someone comparing this chart with an
+    // alert rule has to be reading the same window on both sides.
+    const oldest = times.find(isNum);
+    const covered = newest === null || !isNum(oldest) ? null : newest - oldest;
+    put("chart-caption", covered === null
+      ? "No timestamps in this history yet"
+      : Math.round(covered) + " s of history, " + samples + " samples about " +
+        (samples > 1 ? (covered / (samples - 1)).toFixed(2) : "0.00") + " s apart");
   }
 
   function tile(name, value, note, values, seriesClass) {
@@ -621,6 +644,9 @@
   }
 
   function renderRequests(stats) {
+    // The snapshot's own newest sample is the "now" this table is measured against, so a request the
+    // server finished days ago is not shown as if it had finished this morning.
+    const newest = lastNumber(listAt(pick(stats, ["history"]) || {}, "t"));
     const body = node("request-rows");
     clear(body);
     const recent = listAt(stats, "requests", "recent").filter(
@@ -654,7 +680,7 @@
       const draft = numberAt(entry, "draft_tokens");
       const kept = numberAt(entry, "draft_accepted_tokens");
       add(draft === null || draft === 0 ? DASH : num(draft) + " → " + num(kept), true);
-      add(timeText(numberAt(entry, "finished_at")), true);
+      add(timeText(numberAt(entry, "finished_at"), newest), true);
       body.appendChild(row);
     }
     put("requests-note", shown.length + " shown of " + recent.length + " in requests.recent");
@@ -687,11 +713,17 @@
     return headers;
   }
 
+  // A wedged server answers nothing rather than answering slowly, and fetch has no timeout of its
+  // own: without a deadline the poll below never settles, and the page stops drawing at all instead
+  // of saying the server is gone. One deadline covers both the headers and the body.
   async function requestJson(route) {
+    const deadline = AbortSignal.timeout(FETCH_TIMEOUT_MS);
     let response;
     try {
-      response = await fetch(route, {headers: authHeaders(), cache: "no-store"});
+      response = await fetch(route, {headers: authHeaders(), cache: "no-store", signal: deadline});
     } catch (cause) {
+      // A refused connection, a TimeoutError off the deadline and an AbortError are the same failure
+      // here: no reading, which is what the offline banner already says.
       return {state: "offline"};
     }
     if (response.status === 401 || response.status === 403) return {state: "auth"};
@@ -699,6 +731,9 @@
     try {
       body = await response.json();
     } catch (cause) {
+      // Headers arrived and the body stopped: only the deadline can tell that from a body that came
+      // in broken, and half a reading is no more a reading than a refused connection is.
+      if (deadline.aborted) return {state: "offline"};
       body = null;
     }
     if (!response.ok) return {state: "busy", status: response.status, value: body};
@@ -710,6 +745,7 @@
   let lastHealth = null;
   let lastStats = null;
   let timer = 0;
+  let inFlight = false;
 
   function stateOf(healthResult, statsResult) {
     if (statsResult.state === "auth" || healthResult.state === "auth") return "auth";
@@ -749,9 +785,29 @@
     renderRequests(stats);
   }
 
-  async function loop() {
-    await tick();
-    timer = window.setTimeout(loop, POLL_MS);
+  function plan() {
+    // One timer, always re-planned by the poll that owns it, so a poll that ran long, failed or
+    // timed out is retried at the same rate as one that answered.
+    if (timer !== 0) {
+      window.clearTimeout(timer);
+      timer = 0;
+    }
+    // A hidden tab is nobody's dashboard: nothing is fetched until the page is looked at again.
+    if (document.hidden) return;
+    timer = window.setTimeout(() => { timer = 0; void poll(); }, POLL_MS);
+  }
+
+  async function poll() {
+    // One flight at a time: the key field starts a poll of its own, and a slow one must not grow a
+    // second running next to it.
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      await tick();
+    } finally {
+      inFlight = false;
+    }
+    plan();
   }
 
   function saveKey() {
@@ -761,7 +817,7 @@
     else sessionStorage.removeItem(KEY_STORAGE);
     field.value = "";
     field.placeholder = "required for /stats";
-    void tick();
+    void poll();
   }
 
   node("key-save").addEventListener("click", saveKey);
@@ -769,5 +825,18 @@
     if (event.key === "Enter") saveKey();
   });
 
-  void loop();
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (timer !== 0) {
+        window.clearTimeout(timer);
+        timer = 0;
+      }
+      return;
+    }
+    // Back in view: draw at once instead of showing a tab that went stale while it was hidden, and
+    // let that poll re-plan the rest.
+    void poll();
+  });
+
+  void poll();
 })();

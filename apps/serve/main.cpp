@@ -136,6 +136,22 @@ private:
     StopControl& control_;
 };
 
+// Everything the server borrows is declared after it -- the registry and the Engines inside it -- so
+// all of them are destroyed first, while ~HttpServer runs last. attach() starts the monitor's sampler
+// thread, whose tick asks those services for their counters, so stopping has to happen at scope exit
+// and not in the destructor: by then the registry is gone. This is the only cover for the exits that
+// never reach listen(), where the StopControl callback that would stop the server was never armed.
+class ServerScope {
+public:
+    explicit ServerScope(ninfer::serve::HttpServer& server) : server_(server) {}
+    ~ServerScope() { server_.stop(); }
+    ServerScope(const ServerScope&)            = delete;
+    ServerScope& operator=(const ServerScope&) = delete;
+
+private:
+    ninfer::serve::HttpServer& server_;
+};
+
 // An exception that escapes a request boundary ends the process through std::terminate, and the
 // default handler's message is the only record of which exception it was. Under a container this
 // process is pid 1: the kernel discards the SIGABRT that abort() raises against itself, glibc falls
@@ -320,6 +336,7 @@ int main(int argc, char** argv) {
 
     try {
         ninfer::serve::HttpServer server(options, logger, logging.terminal_panel());
+        const ServerScope server_scope(server);
         if (!server.bind()) {
             operational_log.bind_failure(options.host, options.port);
             return 1;

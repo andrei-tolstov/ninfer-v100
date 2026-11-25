@@ -32,12 +32,46 @@ namespace ninfer::serve {
 
 // The part of a history sample that costs more than reading a published counter: the rates measured
 // between two ticks. The sampler calls the source on its own thread and nowhere else, so a source
-// may keep the state of its previous call without a lock.
+// may keep the state of its previous call without a lock. The source may throw: Engine's
+// published counters come from a route that throws once the Engine has no core, and a source that
+// threw leaves this tick's Engine fields empty rather than ending the sampler or inventing a zero.
 struct EngineFacts {
     std::optional<double> decode_tokens_per_second;
     std::optional<double> prefill_tokens_per_second;
     std::uint64_t waiting_requests = 0;
 };
+
+// What one tick read, in the shape the window stores it: per sample rather than per series, so a
+// device that appears or goes away changes the series the page is handed without rewriting the
+// samples already in the window.
+struct DeviceHistorySample {
+    int index = -1;
+    std::optional<double> utilization_percent;
+    std::optional<double> temperature_celsius;
+    std::optional<double> power_watts;
+    std::optional<std::uint64_t> memory_used_bytes;
+};
+
+struct HistorySample {
+    double at_seconds = 0.0; // unix seconds, so the page can put a clock on its x-axis
+    std::vector<DeviceHistorySample> gpu;
+    std::optional<double> cpu_utilization_percent;
+    std::optional<std::uint64_t> ram_used_bytes;
+    std::optional<double> decode_tokens_per_second;
+    std::optional<double> prefill_tokens_per_second;
+    std::optional<double> first_token_milliseconds;
+    // Empty when the tick could not ask the Engine: a queue that was not read is not a queue that
+    // was empty.
+    std::optional<std::uint64_t> waiting_requests;
+};
+
+// The window in the parallel-array shape /stats and the page plot: one series per device in
+// `devices`, in that order, oldest sample first. A point of a series comes only from a reading that
+// carries that series' own index, so a sample taken before the device existed -- or taken while the
+// devices were reported in another order -- leaves the point empty rather than putting one device's
+// reading on its neighbour's curve.
+[[nodiscard]] MonitorHistory build_window_series(std::span<const ninfer::DeviceTelemetry> devices,
+                                                 const std::deque<HistorySample>& window);
 
 class ServeTelemetry {
 public:
@@ -69,44 +103,41 @@ public:
     [[nodiscard]] std::vector<std::string> device_report() const;
 
 private:
-    struct DeviceHistorySample {
-        int index = -1;
-        std::optional<double> utilization_percent;
-        std::optional<double> temperature_celsius;
-        std::optional<double> power_watts;
-        std::optional<std::uint64_t> memory_used_bytes;
-    };
-
-    struct HistorySample {
-        double at_seconds = 0.0; // unix seconds, so the page can put a clock on its x-axis
-        std::vector<DeviceHistorySample> gpu;
-        std::optional<double> cpu_utilization_percent;
-        std::optional<std::uint64_t> ram_used_bytes;
-        std::optional<double> decode_tokens_per_second;
-        std::optional<double> prefill_tokens_per_second;
-        std::optional<double> first_token_milliseconds;
-        std::uint64_t waiting_requests = 0;
-    };
-
     void run();
     void sample_once();
+    // Publish one tick: the newest reading of the machine and the sample appended to the window.
+    void publish(std::vector<ninfer::DeviceTelemetry> devices, ninfer::HostTelemetrySample host,
+                 HistorySample sample);
+    // The first-token time of a request that finished since the last tick reported one, so the
+    // window plots one request per tick instead of repeating one request across all of it.
+    [[nodiscard]] std::optional<double> first_token_since_last_tick();
 
     ninfer::GpuTelemetry gpu_;
     ninfer::HostTelemetry host_;
     std::function<EngineFacts()> engine_facts_;
 
-    // Guards everything the pollers read; held only for copies, never across a driver call.
+    // Guards what a poll copies about the machine: held for copies only, never across a driver.
     mutable std::mutex state_mutex_;
     std::deque<HistorySample> history_;
-    std::deque<RecentRequest> recent_;
     std::vector<ninfer::DeviceTelemetry> devices_;
     ninfer::HostTelemetrySample host_sample_;
     std::optional<std::chrono::steady_clock::time_point> last_sample_;
+
+    // The finished-request list has a lock of its own. The request-done funnel appends to it on the
+    // hot path, and that append must never wait behind a poll copying the whole window -- three
+    // hundred samples are tens of kilobytes of JSON on a live instance.
+    mutable std::mutex recent_mutex_;
+    std::deque<RecentRequest> recent_;
+    // The newest finished_at the window has already reported a first-token time for.
+    double first_token_watermark_ = 0.0;
 
     std::thread thread_;
     std::mutex wake_mutex_;
     std::condition_variable wake_;
     std::atomic<bool> stopping_{false};
+    // One start()/stop() at a time: the thread handle and the stopping flag only mean something
+    // together, and a shutdown path's stop() races the destructor's.
+    std::mutex lifecycle_mutex_;
 };
 
 } // namespace ninfer::serve

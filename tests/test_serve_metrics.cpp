@@ -1,9 +1,13 @@
 #include "serve/serve_metrics.h"
 
+#include <cmath>
+#include <cstddef>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -25,6 +29,17 @@ std::map<std::string, double> samples(const std::string& body) {
         out[line.substr(0, space)] = std::stod(line.substr(space + 1));
     }
     return out;
+}
+
+// How many times a header line appears: a family that is described twice is not one family, and a
+// scraper rejects the body before it reaches the samples.
+std::size_t header_lines(const std::string& body, std::string_view header) {
+    std::size_t found = 0;
+    for (std::size_t at = body.find(header); at != std::string::npos;) {
+        if (at == 0 || body[at - 1] == '\n') { ++found; }
+        at = body.find(header, at + 1);
+    }
+    return found;
 }
 
 } // namespace
@@ -167,17 +182,44 @@ int main() {
                       "host readings are exported without a label");
     failures += check(at("ninfer:telemetry_sample_age_seconds") == 0.4,
                       "the scrape has no reading of its own freshness");
-    failures += check(body.find("# TYPE ninfer:gpu_energy_joules counter") !=
+    failures += check(body.find("# TYPE ninfer:gpu_energy_joules_total counter") !=
                           std::string::npos &&
                           body.find("# TYPE ninfer:gpu_temperature_celsius gauge") !=
                               std::string::npos &&
                           body.find("# TYPE ninfer:host_memory_used_bytes gauge") !=
                               std::string::npos,
                       "the machine families do not carry their Prometheus type");
+    // Board energy accumulates, so its name says _total and its header says counter: one HELP, one
+    // TYPE, and the old gauge-shaped name gone rather than kept beside it.
+    failures += check(header_lines(body, "# HELP ninfer:gpu_energy_joules_total ") == 1 &&
+                          header_lines(body, "# TYPE ninfer:gpu_energy_joules_total counter") ==
+                              1 &&
+                          body.find("ninfer:gpu_energy_joules{") == std::string::npos &&
+                          at("ninfer:gpu_energy_joules_total{gpu=\"0\"}") == 1234567.0,
+                      "the energy family is not one counter named ninfer:gpu_energy_joules_total");
     // Names move with the card and are not a fixed set: they belong on /stats, never in a label.
     failures += check(body.find("RTX") == std::string::npos &&
                           body.find("name=") == std::string::npos,
                       "a device name reached a metric label");
+
+    // A driver reading that is not a finite number would stop a scraper parsing every series that
+    // follows it, so it is coerced the way the unlabelled writer coerces one: every sample line of
+    // the scrape still has a number in it.
+    MonitorFacts poisoned = monitor;
+    poisoned.devices[0].temperature_celsius = std::numeric_limits<double>::quiet_NaN();
+    poisoned.devices[0].energy_joules       = std::numeric_limits<double>::infinity();
+    poisoned.host.memory_used_bytes         = -std::numeric_limits<double>::infinity();
+    const std::string unstable              = metrics.render(capacity, sample, poisoned);
+    const auto coerced                      = samples(unstable);
+    bool every_sample_is_a_number = true;
+    for (const auto& [series, value] : coerced) {
+        if (!std::isfinite(value)) { every_sample_is_a_number = false; }
+    }
+    failures += check(every_sample_is_a_number, "a non-finite machine reading reached the scrape");
+    failures += check(coerced.at("ninfer:gpu_temperature_celsius{gpu=\"0\"}") == 0.0 &&
+                          coerced.at("ninfer:gpu_energy_joules_total{gpu=\"0\"}") == 0.0 &&
+                          coerced.at("ninfer:host_memory_used_bytes") == 0.0,
+                      "a non-finite machine reading was not written as a parseable number");
 
     const auto empty = samples(ServeMetrics{}.render(LoadCapacity{}, LoadSample{}, MonitorFacts{}));
     failures += check(empty.at("llamacpp:predicted_tokens_seconds") == 0.0 &&

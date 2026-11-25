@@ -82,6 +82,18 @@ cmake --build build --parallel --target ninfer_tests
 ctest --test-dir build -R ninfer_sampling_test --output-on-failure
 ```
 
+`ninfer_numa_test` asks for what a running build needs, and one container default stands in its way:
+Docker's default seccomp profile denies `mbind`, so the call that sets a memory policy answers
+`EPERM` where the test expects it to succeed or to be refused by the kernel for a bad policy. The test
+reports a shard that failed to bind, which is a sandbox detail rather than the code under test. Run
+that one with the profile off:
+
+```bash
+docker run --rm --user 1000:1000 --security-opt seccomp=unconfined \
+  -v "$PWD:/workspace" -w /workspace ninfer-dev:12.8 \
+  ctest --test-dir build -R ninfer_numa_test --output-on-failure
+```
+
 Enable uniform floating-point error records when establishing or reviewing an Op criterion:
 
 ```bash

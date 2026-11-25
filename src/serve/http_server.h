@@ -12,6 +12,7 @@
 #include "serve/serve_options.h"
 #include "serve/serve_telemetry.h"
 #include "serve/text_completion.h"
+#include "serve/webui.h"
 
 #include <httplib.h>
 
@@ -50,6 +51,17 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const ServeOptions
 
 [[nodiscard]] bool matches_bearer_credential(std::string_view authorization,
                                              std::string_view api_key) noexcept;
+
+// Whether this client takes a precompressed copy of a file.
+[[nodiscard]] bool accepts_gzip(const httplib::Request& request) noexcept;
+
+// How a file compiled into the server is answered: revalidated by ETag rather than refetched, and the
+// gzip copy when the build has one and the client takes it. The WebUI's catch-all handler and the
+// monitor page's routes (monitor_routes.h) share these rules because they are the same kind of file,
+// and a client that revalidates with If-None-Match gets the 304 with the revalidation headers still on
+// it -- without those, a cache cannot tell a fresh answer from a stale one.
+void write_static_asset(const httplib::Request& request, httplib::Response& response,
+                        const WebUiAsset& asset);
 
 // Anthropic SDKs append /v1/<endpoint> to their base URL, so a client given the OpenAI-style base
 // URL that already ends in /v1 requests /v1/v1/<endpoint>. Every /v1 API route also answers there:
@@ -186,12 +198,6 @@ private:
     void handle_rerank(const httplib::Request& req, httplib::Response& res);
     void handle_props(const httplib::Request& req, httplib::Response& res) const;
     void handle_webui(const httplib::Request& req, httplib::Response& res) const;
-    // GET /monitor and GET /monitor/<file>: the page compiled into every build (src/serve/
-    // monitor_web), and the only client of the hardware, history and recent-request sections of
-    // /stats. Registered on the main listener and, when there is one, on the poller listener.
-    void handle_monitor(const httplib::Request& req, httplib::Response& res) const;
-    void handle_monitor_asset(const httplib::Request& req, httplib::Response& res) const;
-    void register_monitor_routes(httplib::Server& listener);
 
     // What the server reports about one loaded model, computed once per Engine instance: an
     // unload and a later load start a new one.
@@ -260,19 +266,23 @@ private:
     mutable JsonlRequestLog request_jsonl_;
     ServeMetrics metrics_;
     std::unique_ptr<ConsoleStatsPanel> console_stats_;
-    // The monitor's data, kept by one background tick per second: hardware readings, the history
-    // window and the recent requests. /stats, /metrics and the page read the snapshot it publishes,
-    // so no request ever calls the driver or reads /proc, and the cost is the same whether or not
-    // anyone is watching.
-    std::unique_ptr<ServeTelemetry> telemetry_;
-    // The last tick's Engine counters per model, for the rates above. Written and read only by the
-    // sampler thread; a service that is reloaded replaces its entry by address.
+    // The last tick's Engine counters per model, for the rates the sampler publishes. Written and read
+    // only by the sampler thread; a service that is reloaded replaces its entry by address.
     struct RateSample {
         const GenerationService* service = nullptr;
         ninfer::RuntimeStats stats;
         std::chrono::steady_clock::time_point time;
     };
+    // Declared before telemetry_ on purpose: members are destroyed in reverse order, so this map
+    // outlives the sampler instead of the sampler outliving the map. Every tick reads and writes it
+    // through engine_telemetry_facts(), and ~ServeTelemetry is what joins that thread -- a tick that
+    // lands after the map is gone follows a freed node.
     std::map<std::string, RateSample> telemetry_rates_;
+    // The monitor's data, kept by one background tick per second: hardware readings, the history
+    // window and the recent requests. /stats, /metrics and the page read the snapshot it publishes,
+    // so no request ever calls the driver or reads /proc, and the cost is the same whether or not
+    // anyone is watching.
+    std::unique_ptr<ServeTelemetry> telemetry_;
     httplib::Server server_;
     // Present only with --stats-port.
     httplib::Server stats_server_;

@@ -807,7 +807,7 @@ they advance during a long request rather than at its completion, and their rati
 | `ninfer:gpu_memory_used_bytes{gpu}`, `ninfer:gpu_memory_total_bytes{gpu}` | gauge | device memory, as the driver reports it |
 | `ninfer:gpu_temperature_celsius{gpu}` | gauge | device temperature |
 | `ninfer:gpu_power_watts{gpu}`, `ninfer:gpu_power_limit_watts{gpu}` | gauge | device power draw and its current limit |
-| `ninfer:gpu_energy_joules{gpu}` | counter | device energy since the driver first answered |
+| `ninfer:gpu_energy_joules_total{gpu}` | counter | board energy in joules, since the driver loaded; a driver reload restarts the count, so graph its rate rather than its level |
 | `ninfer:gpu_pcie_link_generation{gpu}`, `ninfer:gpu_pcie_link_width{gpu}` | gauge | the link the device negotiated |
 | `ninfer:gpu_sm_clock_megahertz{gpu}` | gauge | SM clock |
 | `ninfer:host_cpu_utilization_percent` | gauge | CPU utilization over the last two procfs reads |
@@ -837,9 +837,18 @@ is loaded at run time, so the build needs no vendor development files, and a car
 is named in the server's startup report rather than drawn as idle. Answering a poll never calls the
 driver, never reads procfs and never enters the Engine, so a server that is busy -- or wedged -- still
 answers the page that shows why. A reading that was not taken is missing (`null` in `/stats`, no
-sample in `/metrics`), never a zero. History holds the last 300 one-second samples, five minutes; the
-recent list holds the last 24 finished requests, with token counts and timings and no prompt or
-response text.
+sample in `/metrics`), never a zero. History holds the last 300 samples of that sampler; the sampler
+wakes once a second but a poll that arrives late shifts the whole window, so the page labels the
+samples with the timestamps they carry and its caption says the coverage it actually drew. The recent
+list holds the last 24 finished requests, with token counts and timings and no prompt or response
+text.
+
+That snapshot is not a small document: on a server with one device whose history is full, `GET /stats`
+answers 46--50 kB, and about 35 kB of that is the history arrays the page plots -- measured on the
+running server, so the exact figure follows how many recent requests it happens to hold. A scrape of
+`/metrics` carries the current readings and no history, so `/metrics` is the route for anything that
+polls on a schedule -- a Prometheus scrape, an alert rule -- while `/stats` is what the page reads
+once a second to draw a window it could not rebuild from samples it was not given.
 
 ```bash
 curl -H "Authorization: Bearer local-secret" http://127.0.0.1:8081/stats | jq .hardware
@@ -1939,8 +1948,14 @@ the catalog in place of the default hybrid prefix cache.
 ## Authentication and CORS
 
 Pass `--api-key VALUE` to require the same value as an OpenAI bearer token or Anthropic
-`x-api-key` header. `GET /health`, CORS preflight requests, the WebUI's pages and the monitor page with its files
-`GET /stats` and `GET /metrics` require the key, on `--stats-port` too. The monitor page carries no
+`x-api-key` header. Four things are answered without it: `GET /health`, a CORS preflight, the monitor
+page and the two files it loads, and, when a WebUI is compiled in, the WebUI's own pages and static
+files. None of them reveals a reading: they say that a server is there and give a browser what it
+needs to draw a page. Everything else needs the key, `GET /stats` and `GET /metrics` included, on
+`--stats-port` exactly as on the main port -- both carry the engine's counters and the machine's
+readings. The monitor page is on the first side of that line and the two routes it polls are on the
+second: opening it needs no key, and it asks for one when a poll of those routes is refused (see
+[Monitor](#monitor)).
 
 ```bash
 curl http://127.0.0.1:8080/v1/models \

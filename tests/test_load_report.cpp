@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -17,6 +18,16 @@ int check(bool condition, const char* message) {
     if (condition) { return 0; }
     std::cerr << message << '\n';
     return 1;
+}
+
+// The object's keys against the set its reader is built for. The sets are spelled out rather than
+// counted: a renamed key would pass a count, and a count that only moves when a field is renamed
+// teaches nothing about what a field costs.
+bool has_keys(const Json& object, std::vector<std::string> keys) {
+    std::vector<std::string> actual;
+    for (const auto& field : object.items()) { actual.push_back(field.key()); }
+    std::sort(keys.begin(), keys.end());
+    return actual == keys;
 }
 
 } // namespace
@@ -91,6 +102,12 @@ int main() {
                   occupancy.at("host_kv_bytes") == 1024,
               "checkpoint occupancy");
 
+    // /v1/load is what a load balancer parses on every poll: the keys it reads are the whole
+    // contract, and one added per release is one more thing for every gateway to keep up with.
+    failures += check(has_keys(report, {"object", "model", "uptime_seconds", "capacity", "requests",
+                                        "occupancy", "counters"}),
+                      "the load report grew or lost a top-level key");
+
     const Json& counters = report.at("counters");
     failures += check(counters.at("computed_prefill_tokens").get<std::uint64_t>() ==
                           std::numeric_limits<std::uint64_t>::max() - 1,
@@ -138,6 +155,18 @@ int main() {
     failures += check(
         !Json::parse(make_load_report(capacity, sample)).at("requests").contains("peak_admitted"),
         "the load report grew the stats-only ingress peak");
+    // /stats is the load report plus the since-startup throughput blocks, the queue and the three
+    // monitor sections: the page is built against exactly that list.
+    failures += check(has_keys(stats, {"object", "model", "uptime_seconds", "capacity", "requests",
+                                       "occupancy", "counters", "tokens",
+                                       "throughput_tokens_per_second", "scheduler", "decode_batch",
+                                       "host_work", "context_cache", "queue", "hardware",
+                                       "history"}),
+                      "the stats report grew or lost a top-level section");
+    failures += check(stats.at("requests").contains("recent") &&
+                          stats.at("hardware").contains("gpu") &&
+                          stats.at("history").contains("t"),
+                      "a monitor section of the stats report was renamed or dropped");
     failures +=
         check(stats.at("queue").at("entries").empty(), "an empty queue reported waiting entries");
     failures += check(!stats.contains("ngram_table"), "a model without row reads reported n-gram activity");
@@ -262,10 +291,16 @@ int main() {
         monitored.at("requests").at("recent")[0]
             .at("completion_tokens_per_second").is_null(),
         "a request with no measured total was given an invented rate");
-    // What a recent entry carries is fixed: the prompt and the response stay in the request log, so
-    // an entry that grew a field would put caller-supplied words where a metric is read.
-    failures += check(monitored.at("requests").at("recent")[0].size() == 14,
-                      "a recent-request entry grew past the fields the monitor reads");
+    // What a recent entry carries: an id, an outcome and measurements. The prompt, the response and
+    // any other request text stay in the request log, so an entry that grew a text field would put
+    // caller-supplied words where a metric is read -- hence the allowed names, not a field count.
+    failures += check(has_keys(monitored.at("requests").at("recent")[0],
+                               {"request_id", "protocol", "model", "outcome", "finish",
+                                "prompt_tokens", "completion_tokens", "first_token_milliseconds",
+                                "total_milliseconds", "completion_tokens_per_second",
+                                "prefix_cache_hit_tokens", "draft_tokens", "draft_accepted_tokens",
+                                "finished_at"}),
+                      "a recent-request entry grew a field the monitor does not read");
     failures += check(!Json::parse(make_load_report(capacity, sample)).contains("hardware"),
                       "the load report grew the stats-only monitor sections");
 

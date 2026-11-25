@@ -24,6 +24,7 @@ add_library(ninfer_serve STATIC
   operational_log.cpp
   request_log.cpp
   http_server.cpp
+  monitor_routes.cpp
   mcp_proxy.cpp
   load_report.cpp
   serve_metrics.cpp

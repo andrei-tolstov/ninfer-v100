@@ -1,4 +1,5 @@
 #include "serve/http_server.h"
+#include "serve/monitor_routes.h"
 
 #include <nlohmann/json.hpp>
 
@@ -14,6 +15,103 @@ int check(bool condition, const char* message) {
     if (condition) { return 0; }
     std::cerr << message << '\n';
     return 1;
+}
+
+// Every answer the monitor routes owe, asked of one listener through the loopback. The routes are the
+// product's own: `listener` gets register_monitor_routes exactly as HttpServer gives it to the main
+// listener and, with --stats-port, to the pollers' one. Nothing here restates a route pattern, an
+// entity tag or a content type, so what these checks see is what ninfer-serve answers, and changing
+// the route changes the test rather than quietly leaving it green.
+//
+// The unrelated /stats route is not filler: without something a traversal could reach, a 404 from
+// "/monitor/../stats" would only prove that nothing is listening.
+int check_monitor_listener(httplib::Server& listener) {
+    int failures = 0;
+    ninfer::serve::register_monitor_routes(listener);
+    listener.Get("/stats", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content("{\"status\":\"ok\"}", "application/json");
+    });
+    const int port = listener.bind_to_any_port("127.0.0.1");
+    if (port <= 0) {
+        std::cerr << "monitor test listener could not bind a loopback port\n";
+        return failures + 1;
+    }
+    std::thread running([&listener] { listener.listen_after_bind(); });
+    listener.wait_until_ready();
+    httplib::Client client("127.0.0.1", port);
+
+    const auto status_of = [&client](const char* path) {
+        const httplib::Result result = client.Get(path);
+        return result ? result->status : -1;
+    };
+    // A named httplib::Headers: the same brace list would also build a Params map, and the overload
+    // set would rather leave the call ambiguous than pick one.
+    const auto revalidate = [&client](const std::string& tag) {
+        const httplib::Headers condition{{"If-None-Match", tag}};
+        const httplib::Result result = client.Get("/monitor", condition);
+        return result ? result->status : -1;
+    };
+
+    failures += check(status_of("/stats") == 200,
+                      "a route next to the monitor must answer or the traversal checks prove nothing");
+
+    const httplib::Result page   = client.Get("/monitor");
+    const httplib::Result script = client.Get("/monitor/monitor.js");
+    const httplib::Result sheet  = client.Get("/monitor/monitor.css");
+    failures += check(page && page->status == 200 && !page->body.empty() &&
+                          page->get_header_value("Content-Type").starts_with("text/html"),
+                      "GET /monitor must answer with the page compiled into the build, as HTML");
+    failures += check(script && script->status == 200 && !script->body.empty() &&
+                          script->get_header_value("Content-Type").starts_with("text/javascript"),
+                      "GET /monitor/monitor.js must answer with the script and its own content type");
+    failures += check(sheet && sheet->status == 200 && !sheet->body.empty() &&
+                          sheet->get_header_value("Content-Type").starts_with("text/css"),
+                      "GET /monitor/monitor.css must answer with the stylesheet and its own content type");
+
+    // The page is polled, so it is revalidated rather than refetched: the tag that names this copy, the
+    // rule that says to ask again, and the encoding the tag belongs to.
+    const std::string etag = page ? page->get_header_value("ETag") : std::string();
+    failures += check(!etag.empty() && etag.front() == '"' && etag.back() == '"',
+                      "the page must be answered with a quoted entity tag a poll can send back");
+    failures += check(page && page->get_header_value("Cache-Control") == "no-cache" &&
+                          page->get_header_value("Vary") == "Accept-Encoding",
+                      "a polled file must say to revalidate and what its tag varies by");
+
+    // What a revalidating client really sends: the tag back verbatim, the same tag with its weak flag
+    // (a conditional GET compares values, not flags: RFC 9110 8.8.3.2), the tag after another one in
+    // the same header, or the wildcard. Each of those is a whole file the server must not send again.
+    failures += check(revalidate(etag) == 304, "the page's own tag must answer 304");
+    failures += check(revalidate("W/" + etag) == 304,
+                      "a weak copy of the same tag must answer 304: the value decides, not the flag");
+    failures += check(revalidate("\"0000000000000000\", " + etag) == 304,
+                      "a tag after another tag in the same header must still be found");
+    failures += check(revalidate("*") == 304, "If-None-Match: * covers the page that is being asked for");
+    failures += check(revalidate("\"0000000000000000\"") == 200 &&
+                          revalidate(etag.substr(1, etag.size() - 2)) == 200,
+                      "a tag this server never sent, or one without its quotes, must not answer 304");
+
+    // A 304 has to carry what the cache needs to keep its entry, and nothing else.
+    const httplib::Headers same_tag{{"If-None-Match", etag}};
+    const httplib::Result again = client.Get("/monitor", same_tag);
+    failures += check(again && again->status == 304 && again->body.empty() &&
+                          again->get_header_value("ETag") == etag &&
+                          again->get_header_value("Cache-Control") == "no-cache" &&
+                          again->get_header_value("Vary") == "Accept-Encoding",
+                      "a 304 must keep the tag, the revalidation rule and the Vary of the answer");
+
+    // One path segment, one name: that is what keeps the handler from ever being asked what a path
+    // means. The encoded form is not a way round it, because cpp-httplib decodes the request target
+    // before it routes, so "/monitor/%2e%2e%2fstats" is one path to the matcher, not three escapes.
+    failures += check(status_of("/monitor/../stats") == 404 &&
+                          status_of("/monitor/%2e%2e%2fstats") == 404 &&
+                          status_of("/monitor/a/monitor.js") == 404 &&
+                          status_of("/monitor/monitor.js/") == 404 &&
+                          status_of("/monitoring") == 404,
+                      "the asset route must name one path segment under /monitor/ and nothing else");
+
+    listener.stop();
+    running.join();
+    return failures;
 }
 
 } // namespace
@@ -94,7 +192,6 @@ int main() {
         listener.join();
     }
 
-
     // The monitor page is readable without a key while every number on it is not: the shell is
     // static and carries no information about the model, while /stats and /metrics are what would
     // leak it. A deployment that must not reveal that a monitor exists runs behind a proxy that
@@ -109,6 +206,11 @@ int main() {
                           !needs_key("GET", "/monitor/monitor.js", false) &&
                           !needs_key("GET", "/monitor/monitor.css", true),
                       "the monitor page was put behind the API key");
+    // Only a GET of the page or of one file under it is exempt: a trailing slash names no file, and no
+    // method that could change anything reads a dashboard.
+    failures += check(needs_key("GET", "/monitor/", false) && needs_key("POST", "/monitor", false) &&
+                          needs_key("POST", "/monitor/monitor.js", false),
+                      "the key exemption grew past a GET of the page or one of its files");
     failures += check(needs_key("POST", "/monitor", true) &&
                           needs_key("DELETE", "/monitor/monitor.js", true),
                       "reading the monitor page is not the only request exempt from the key");
@@ -122,38 +224,12 @@ int main() {
     failures += check(needs_key("GET", "/monitoring", false),
                       "a route next to the monitor inherited its exemption");
 
-    // The asset route names one path segment: anything with a separator in it never reaches a
-    // handler, so the handler is never asked to decide what a path means.
-    httplib::Server monitor_server;
-    monitor_server.Get("/monitor", [](const httplib::Request&, httplib::Response& res) {
-        res.set_content("page", "text/html");
-    });
-    monitor_server.Get(R"(/monitor/([A-Za-z0-9._-]+))", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_content(req.matches.size() > 1 ? req.matches[1].str() : "", "text/plain");
-    });
-    const int monitor_port = monitor_server.bind_to_any_port("127.0.0.1");
-    failures += check(monitor_port > 0, "monitor test server could not bind a loopback port");
-    if (monitor_port > 0) {
-        std::thread monitor_listener([&monitor_server] { monitor_server.listen_after_bind(); });
-        monitor_server.wait_until_ready();
-        httplib::Client monitor_client("127.0.0.1", monitor_port);
-        const auto monitor_get = [&monitor_client](const char* path) {
-            const httplib::Result result = monitor_client.Get(path);
-            return result ? result->status : -1;
-        };
-        const httplib::Result page = monitor_client.Get("/monitor");
-        const httplib::Result asset = monitor_client.Get("/monitor/monitor.js");
-        failures += check(page && page->status == 200 && page->body == "page",
-                          "the monitor page route does not answer");
-        failures += check(asset && asset->status == 200 && asset->body == "monitor.js",
-                          "a monitor asset route lost the name it was given");
-        failures += check(monitor_get("/monitor/a/b") == 404 &&
-                              monitor_get("/monitor/monitor.js/") == 404 &&
-                              monitor_get("/monitoring") == 404,
-                          "the asset route accepted more than one path segment");
-        monitor_server.stop();
-        monitor_listener.join();
-    }
+    // The same registration answers on both listeners, so a poller pointed at --stats-port sees the
+    // page and its files by the same rules as one on the serving port.
+    httplib::Server main_listener;
+    httplib::Server poller_listener;
+    failures += check_monitor_listener(main_listener);
+    failures += check_monitor_listener(poller_listener);
 
     if (failures == 0) { std::cout << "http routes tests passed\n"; }
     return failures == 0 ? 0 : 1;

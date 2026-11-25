@@ -9,9 +9,15 @@
 namespace ninfer::serve {
 namespace {
 
+// A reading that is not a finite number would stop a scraper parsing the rest of the body, so no
+// writer lets one through. One rule for both writers keeps them from drifting apart.
+double finite_or_zero(double value) {
+    return std::isfinite(value) ? value : 0.0;
+}
+
 void append(std::string& out, const char* name, const char* type, const char* help, double value) {
     char line[640];
-    const double finite = std::isfinite(value) ? value : 0.0;
+    const double finite = finite_or_zero(value);
     std::snprintf(line, sizeof(line), "# HELP %s %s\n# TYPE %s %s\n%s %.17g\n", name, help, name,
                   type, name, finite);
     out += line;
@@ -114,13 +120,16 @@ void append_context_cache(std::string& out, const ninfer::RuntimeStats& stats) {
 }
 
 
-// A labelled gauge the driver may not answer for. No sample is emitted at all: a zero there would
-// report an idle device to an alert rule, which is the opposite of what an unreadable device means.
-void append_gauge(std::string& out, const char* name, const std::string& labels,
-                  const std::optional<double>& value) {
+// One reading of a labelled family, whatever type the family is. A reading the driver did not give
+// emits no sample at all: a zero there would report an idle device to an alert rule, which is the
+// opposite of what an unreadable device means. A reading kept as a count or an integer is the same
+// reading, so the families all reach this one writer instead of spelling out the conversion.
+template <typename T>
+void append_reading(std::string& out, const char* name, const std::string& labels,
+                    const std::optional<T>& value) {
     if (!value.has_value()) { return; }
     char text[64];
-    std::snprintf(text, sizeof(text), "%.17g", *value);
+    std::snprintf(text, sizeof(text), "%.17g", finite_or_zero(static_cast<double>(*value)));
     out.append(name);
     if (!labels.empty()) { out.append("{").append(labels).append("}"); }
     out.append(" ").append(text).append("\n");
@@ -141,7 +150,8 @@ void append_hardware(std::string& out, const MonitorFacts& monitor) {
     append_family(out, "ninfer:gpu_power_watts", "gauge", "What the device is drawing, watts.");
     append_family(out, "ninfer:gpu_power_limit_watts", "gauge",
                   "The power limit the device is running under, watts.");
-    append_family(out, "ninfer:gpu_energy_joules", "counter",
+    // A monotonically accumulated reading, so the name says _total and the header says counter.
+    append_family(out, "ninfer:gpu_energy_joules_total", "counter",
                   "Board energy since the driver loaded, joules.");
     append_family(out, "ninfer:gpu_pcie_link_generation", "gauge",
                   "The PCIe link generation the device is trained to.");
@@ -152,31 +162,16 @@ void append_hardware(std::string& out, const MonitorFacts& monitor) {
     for (const ninfer::DeviceTelemetry& device : monitor.devices) {
         const std::string quote  = "\"";
         const std::string labels = "gpu=" + quote + std::to_string(device.index) + quote;
-        append_gauge(out, "ninfer:gpu_utilization_percent", labels, device.utilization_percent);
-        append_gauge(out, "ninfer:gpu_temperature_celsius", labels, device.temperature_celsius);
-        append_gauge(out, "ninfer:gpu_power_watts", labels, device.power_watts);
-        append_gauge(out, "ninfer:gpu_power_limit_watts", labels, device.power_limit_watts);
-        append_gauge(out, "ninfer:gpu_energy_joules", labels, device.energy_joules);
-        append_gauge(out, "ninfer:gpu_memory_used_bytes", labels,
-                     device.memory_used_bytes.has_value()
-                         ? std::optional<double>(static_cast<double>(*device.memory_used_bytes))
-                         : std::nullopt);
-        append_gauge(out, "ninfer:gpu_memory_total_bytes", labels,
-                     device.memory_total_bytes.has_value()
-                         ? std::optional<double>(static_cast<double>(*device.memory_total_bytes))
-                         : std::nullopt);
-        append_gauge(out, "ninfer:gpu_pcie_link_generation", labels,
-                     device.pcie_link_generation.has_value()
-                         ? std::optional<double>(static_cast<double>(*device.pcie_link_generation))
-                         : std::nullopt);
-        append_gauge(out, "ninfer:gpu_pcie_link_width", labels,
-                     device.pcie_link_width.has_value()
-                         ? std::optional<double>(static_cast<double>(*device.pcie_link_width))
-                         : std::nullopt);
-        append_gauge(out, "ninfer:gpu_sm_clock_megahertz", labels,
-                     device.sm_clock_mhz.has_value()
-                         ? std::optional<double>(static_cast<double>(*device.sm_clock_mhz))
-                         : std::nullopt);
+        append_reading(out, "ninfer:gpu_utilization_percent", labels, device.utilization_percent);
+        append_reading(out, "ninfer:gpu_temperature_celsius", labels, device.temperature_celsius);
+        append_reading(out, "ninfer:gpu_power_watts", labels, device.power_watts);
+        append_reading(out, "ninfer:gpu_power_limit_watts", labels, device.power_limit_watts);
+        append_reading(out, "ninfer:gpu_energy_joules_total", labels, device.energy_joules);
+        append_reading(out, "ninfer:gpu_memory_used_bytes", labels, device.memory_used_bytes);
+        append_reading(out, "ninfer:gpu_memory_total_bytes", labels, device.memory_total_bytes);
+        append_reading(out, "ninfer:gpu_pcie_link_generation", labels, device.pcie_link_generation);
+        append_reading(out, "ninfer:gpu_pcie_link_width", labels, device.pcie_link_width);
+        append_reading(out, "ninfer:gpu_sm_clock_megahertz", labels, device.sm_clock_mhz);
     }
 
     append_family(out, "ninfer:host_cpu_utilization_percent", "gauge",
@@ -184,16 +179,10 @@ void append_hardware(std::string& out, const MonitorFacts& monitor) {
     append_family(out, "ninfer:host_memory_used_bytes", "gauge",
                   "This machine's memory in use: total minus what the kernel calls available.");
     append_family(out, "ninfer:host_memory_total_bytes", "gauge", "This machine's memory, bytes.");
-    append_gauge(out, "ninfer:host_cpu_utilization_percent", "",
-                 monitor.host.cpu_utilization_percent);
-    append_gauge(out, "ninfer:host_memory_used_bytes", "",
-                 monitor.host.memory_used_bytes.has_value()
-                     ? std::optional<double>(static_cast<double>(*monitor.host.memory_used_bytes))
-                     : std::nullopt);
-    append_gauge(out, "ninfer:host_memory_total_bytes", "",
-                 monitor.host.memory_total_bytes.has_value()
-                     ? std::optional<double>(static_cast<double>(*monitor.host.memory_total_bytes))
-                     : std::nullopt);
+    append_reading(out, "ninfer:host_cpu_utilization_percent", "",
+                   monitor.host.cpu_utilization_percent);
+    append_reading(out, "ninfer:host_memory_used_bytes", "", monitor.host.memory_used_bytes);
+    append_reading(out, "ninfer:host_memory_total_bytes", "", monitor.host.memory_total_bytes);
 
     // The scrape's own freshness check: it always has a value, and it grows when the sampler stops,
     // so a stalled monitor is visible instead of looking like a machine that stopped working.

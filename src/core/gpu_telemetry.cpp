@@ -2,7 +2,8 @@
 
 #include <cuda_runtime_api.h>
 
-#include <cstdio>
+#include <algorithm>
+#include <array>
 #include <utility>
 
 #if defined(_WIN32)
@@ -18,24 +19,33 @@ namespace ninfer {
 namespace {
 
 // The entry points and structures this needs, declared from NVML's stable C ABI the way
-// gpu_clock_floor.cpp does it. Only nvmlInit_v2 and the identity queries are required; the power,
-// energy and PCIe queries are looked up but may legitimately be missing from an older driver, in
-// which case those fields stay empty.
+// gpu_clock_floor.cpp does it. The session, the identity queries and the walk that pairs a CUDA
+// index with an NVML device are required; the power, energy and PCIe queries are looked up but may
+// legitimately be missing from an older driver, in which case those fields stay empty.
 using NvmlReturn = int;
 using NvmlDevice = void*;
 using InitFn     = NvmlReturn (*)();
 using ShutdownFn = NvmlReturn (*)();
 using ErrorFn    = const char* (*)(NvmlReturn);
-using ByPciFn    = NvmlReturn (*)(const char*, NvmlDevice*);
 using ByIndexFn  = NvmlReturn (*)(unsigned int, NvmlDevice*);
+using PciInfoFn  = NvmlReturn (*)(NvmlDevice, struct NvmlPciInfo*);
 using NameFn     = NvmlReturn (*)(NvmlDevice, char*, unsigned int);
 using UtilFn     = NvmlReturn (*)(NvmlDevice, struct NvmlUtilization*);
 using MemoryFn   = NvmlReturn (*)(NvmlDevice, struct NvmlMemory*);
 using TempFn     = NvmlReturn (*)(NvmlDevice, int, unsigned int*);
 using PowerFn    = NvmlReturn (*)(NvmlDevice, unsigned int*);
 using EnergyFn   = NvmlReturn (*)(NvmlDevice, unsigned long long*);
-using LinkFn     = NvmlReturn (*)(NvmlDevice, int*);
+using LinkFn     = NvmlReturn (*)(NvmlDevice, unsigned int*);
 using ClockFn    = NvmlReturn (*)(NvmlDevice, int, unsigned int*);
+
+constexpr NvmlReturn kNvmlSuccess       = 0;
+constexpr int kNvmlTemperatureGpu       = 0;
+constexpr int kNvmlClockSm              = 1;
+constexpr unsigned int kNameBufferBytes = 96;
+// NVML's own buffer sizes for a PCI bus id: the wide spelling nvmlDeviceGetPciInfo_v3 writes and
+// the legacy one that shares the record. cudaDeviceGetPCIBusId asks for the same width.
+constexpr int kPciBusIdBufferBytes = 32;
+constexpr int kPciBusIdLegacyBytes = 16;
 
 struct NvmlUtilization {
     unsigned int gpu;
@@ -50,11 +60,18 @@ struct NvmlMemory {
     unsigned long long used;
 };
 
-constexpr NvmlReturn kNvmlSuccess         = 0;
-constexpr int kNvmlTemperatureGpu         = 0;
-constexpr int kNvmlClockSm                = 1;
-constexpr unsigned int kNameBufferBytes   = 96;
-constexpr int kPciBusIdBufferBytes         = 32;
+// nvmlPciInfo_t as the _v3 call leaves it: the legacy bus id, the numeric identity, and the wide
+// bus id. Only the wide bus id is read, but the record has to be the size and shape the driver
+// writes into or the answer lands in the wrong field.
+struct NvmlPciInfo {
+    char bus_id_legacy[kPciBusIdLegacyBytes];
+    unsigned int domain;
+    unsigned int bus;
+    unsigned int device;
+    unsigned int function;
+    unsigned int device_id;
+    char bus_id[kPciBusIdBufferBytes];
+};
 
 const char* symbol_source(void* library, const char* name) {
 #if defined(_WIN32)
@@ -70,7 +87,46 @@ Fn load_symbol(void* library, const char* name) {
     return reinterpret_cast<Fn>(symbol_source(library, name));
 }
 
+// One field of a PCI bus id: a small hexadecimal number whose leading zeros only record how wide
+// the printer padded the field, so they carry no identity.
+bool parse_bus_id_field(std::string_view field, unsigned int& value) noexcept {
+    if (field.empty() || field.size() > 8) { return false; }
+    value = 0;
+    for (const char character : field) {
+        unsigned int digit = 0;
+        if (character >= '0' && character <= '9') { digit = static_cast<unsigned int>(character - '0'); }
+        else if (character >= 'a' && character <= 'f') { digit = static_cast<unsigned int>(character - 'a') + 10u; }
+        else if (character >= 'A' && character <= 'F') { digit = static_cast<unsigned int>(character - 'A') + 10u; }
+        else { return false; }
+        value = value * 16u + digit;
+    }
+    return true;
+}
+
+// domain:bus:device.function as four numbers. Anything the separators do not divide that way, or a
+// field that is not hexadecimal, is not a bus id; a stray separator is left inside a field and the
+// parse refuses it there.
+bool split_bus_id(std::string_view bus_id, std::array<unsigned int, 4>& fields) noexcept {
+    const auto first = bus_id.find(':');
+    if (first == std::string_view::npos) { return false; }
+    const auto second = bus_id.find(':', first + 1);
+    if (second == std::string_view::npos) { return false; }
+    const auto dot = bus_id.find('.', second + 1);
+    if (dot == std::string_view::npos) { return false; }
+    return parse_bus_id_field(bus_id.substr(0, first), fields[0]) &&
+           parse_bus_id_field(bus_id.substr(first + 1, second - first - 1), fields[1]) &&
+           parse_bus_id_field(bus_id.substr(second + 1, dot - second - 1), fields[2]) &&
+           parse_bus_id_field(bus_id.substr(dot + 1), fields[3]);
+}
+
 } // namespace
+
+bool bus_ids_match(std::string_view cuda_bus_id, std::string_view nvml_bus_id) noexcept {
+    std::array<unsigned int, 4> cuda{};
+    std::array<unsigned int, 4> nvml{};
+    if (!split_bus_id(cuda_bus_id, cuda) || !split_bus_id(nvml_bus_id, nvml)) { return false; }
+    return cuda == nvml;
+}
 
 struct GpuTelemetry::Nvml {
     ~Nvml() {
@@ -87,20 +143,20 @@ struct GpuTelemetry::Nvml {
         return text != nullptr ? text : "NVML error " + std::to_string(result);
     }
 
-    void* library       = nullptr;
-    bool initialized    = false;
-    InitFn init         = nullptr;
-    ShutdownFn shutdown = nullptr;
+    void* library        = nullptr;
+    bool initialized     = false;
+    InitFn init          = nullptr;
+    ShutdownFn shutdown  = nullptr;
     ErrorFn error_string = nullptr;
-    ByPciFn by_pci      = nullptr;
-    ByIndexFn by_index  = nullptr;
-    NameFn name         = nullptr;
-    UtilFn utilization  = nullptr;
-    MemoryFn memory     = nullptr;
-    TempFn temperature  = nullptr;
-    PowerFn power       = nullptr;
-    PowerFn power_limit = nullptr;
-    EnergyFn energy     = nullptr;
+    ByIndexFn by_index   = nullptr;
+    PciInfoFn pci_info   = nullptr;
+    NameFn name          = nullptr;
+    UtilFn utilization   = nullptr;
+    MemoryFn memory      = nullptr;
+    TempFn temperature   = nullptr;
+    PowerFn power        = nullptr;
+    PowerFn power_limit  = nullptr;
+    EnergyFn energy      = nullptr;
     LinkFn pcie_generation = nullptr;
     LinkFn pcie_width      = nullptr;
     ClockFn clock            = nullptr;
@@ -136,21 +192,26 @@ std::shared_ptr<GpuTelemetry::Nvml> GpuTelemetry::load_nvml(std::vector<std::str
     nvml->init          = load_symbol<InitFn>(library, "nvmlInit_v2");
     nvml->shutdown      = load_symbol<ShutdownFn>(library, "nvmlShutdown");
     nvml->error_string  = load_symbol<ErrorFn>(library, "nvmlErrorString");
-    nvml->by_pci        = load_symbol<ByPciFn>(library, "nvmlDeviceGetHandleByPciBusId_v2");
     nvml->by_index      = load_symbol<ByIndexFn>(library, "nvmlDeviceGetHandleByIndex_v2");
+    nvml->pci_info      = load_symbol<PciInfoFn>(library, "nvmlDeviceGetPciInfo_v3");
     nvml->name          = load_symbol<NameFn>(library, "nvmlDeviceGetName");
     nvml->utilization   = load_symbol<UtilFn>(library, "nvmlDeviceGetUtilizationRates");
     nvml->memory        = load_symbol<MemoryFn>(library, "nvmlDeviceGetMemoryInfo");
     nvml->temperature   = load_symbol<TempFn>(library, "nvmlDeviceGetTemperature");
     nvml->power         = load_symbol<PowerFn>(library, "nvmlDeviceGetPowerUsage");
-    nvml->power_limit   = load_symbol<PowerFn>(library, "nvmlDeviceGetPowerManagementLimit");
+    nvml->power_limit   = load_symbol<PowerFn>(library, "nvmlDeviceGetEnforcedPowerLimit");
     nvml->energy        = load_symbol<EnergyFn>(library, "nvmlDeviceGetTotalEnergyConsumption");
     nvml->pcie_generation = load_symbol<LinkFn>(library, "nvmlDeviceGetCurrPcieLinkGeneration");
     nvml->pcie_width      = load_symbol<LinkFn>(library, "nvmlDeviceGetCurrPcieLinkWidth");
     nvml->clock         = load_symbol<ClockFn>(library, "nvmlDeviceGetClockInfo");
 
-    const bool required = nvml->init != nullptr && nvml->by_pci != nullptr && nvml->name != nullptr &&
-                          nvml->utilization != nullptr && nvml->memory != nullptr;
+    // The session, the shutdown and the walk that names each device are what every reading depends
+    // on: without by_index and pci_info there is no way to say which NVML device a CUDA index is,
+    // and a panel that guessed would show one card's temperature under another card's name.
+    const bool required = nvml->init != nullptr && nvml->shutdown != nullptr &&
+                          nvml->by_index != nullptr && nvml->pci_info != nullptr &&
+                          nvml->name != nullptr && nvml->utilization != nullptr &&
+                          nvml->memory != nullptr;
     if (!required) {
         report.push_back("device telemetry: the NVML library is older than this build expects, so "
                          "the monitor reports no GPU values");
@@ -166,38 +227,71 @@ std::shared_ptr<GpuTelemetry::Nvml> GpuTelemetry::load_nvml(std::vector<std::str
 }
 
 GpuTelemetry::GpuTelemetry(std::span<const int> devices) {
+    // One row per device asked for: an index named twice would put the same card on the panel
+    // twice, and a negative index is not a device at all. Either way the operator is told which
+    // index was dropped instead of wondering why a row is missing.
+    std::vector<int> wanted;
+    wanted.reserve(devices.size());
+    for (const int index : devices) {
+        if (index < 0) {
+            report_.push_back("device telemetry: CUDA device " + std::to_string(index) +
+                              " is not a device index, so the monitor leaves it out");
+            continue;
+        }
+        if (std::find(wanted.begin(), wanted.end(), index) != wanted.end()) {
+            report_.push_back("device telemetry: CUDA device " + std::to_string(index) +
+                              " was asked for more than once, so the monitor reports it once");
+            continue;
+        }
+        wanted.push_back(index);
+    }
+
     nvml_ = load_nvml(report_);
     if (nvml_ == nullptr) {
-        handles_.reserve(devices.size());
-        for (const int index : devices) { handles_.push_back(Handle{index, nullptr, {}}); }
+        handles_.reserve(wanted.size());
+        for (const int index : wanted) { handles_.push_back(Handle{index, nullptr, {}}); }
         return;
     }
-    resolve(devices);
+    resolve(wanted);
 }
 
 GpuTelemetry::~GpuTelemetry() = default;
 
 void GpuTelemetry::resolve(std::span<const int> devices) {
+    // NVML numbers its devices in the driver's order, CUDA in the order this process chose, and
+    // CUDA_DEVICE_ORDER or the runtime's own sorting moves a device between the two without moving
+    // its slot on the bus. A PCI bus id is the one name both sides print for the same slot, so NVML
+    // is walked once here -- by_index answers until the slot numbers run out -- and a CUDA index
+    // keeps the NVML device with the matching bus id. Assuming the two numbers are equal would
+    // silently report the wrong card.
+    struct NvmlSlot {
+        NvmlDevice device;
+        std::string bus_id;
+    };
+    std::vector<NvmlSlot> slots;
+    for (unsigned int slot_number = 0;; ++slot_number) {
+        NvmlDevice device = nullptr;
+        if (nvml_->by_index(slot_number, &device) != kNvmlSuccess) { break; }
+        NvmlPciInfo pci{};
+        if (nvml_->pci_info(device, &pci) != kNvmlSuccess) { continue; }
+        slots.push_back(NvmlSlot{device, pci.bus_id});
+    }
+
     for (const int index : devices) {
         Handle handle;
         handle.index = index;
         char bus_id[kPciBusIdBufferBytes] = {};
-        const cudaError_t bus             = cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), index);
-        if (bus == cudaSuccess) {
-            if (nvml_->by_pci(bus_id, &handle.device) != kNvmlSuccess) { handle.device = nullptr; }
-        }
-        // A bus id CUDA cannot read, or an NVML that does not know that bus, is still usually the
-        // device at the same index; the CUDA and NVML orders agree unless the operator reordered
-        // with CUDA_DEVICE_ORDER, and a wrong handle is worse than no handle only when the label
-        // says which device it is.
-        if (handle.device == nullptr && nvml_->by_index != nullptr && index >= 0) {
-            if (nvml_->by_index(static_cast<unsigned int>(index), &handle.device) != kNvmlSuccess) {
-                handle.device = nullptr;
+        if (cudaDeviceGetPCIBusId(bus_id, kPciBusIdBufferBytes, index) == cudaSuccess) {
+            for (const NvmlSlot& slot : slots) {
+                if (bus_ids_match(bus_id, slot.bus_id)) {
+                    handle.device = slot.device;
+                    break;
+                }
             }
         }
         if (handle.device == nullptr) {
             report_.push_back("device telemetry: CUDA device " + std::to_string(index) +
-                              " has no NVML handle, so the monitor leaves it out");
+                              " has no matching NVML handle, so the monitor leaves it out");
         } else if (nvml_->name != nullptr) {
             char name[kNameBufferBytes] = {};
             if (nvml_->name(handle.device, name, kNameBufferBytes) == kNvmlSuccess) {
@@ -244,30 +338,34 @@ std::vector<DeviceTelemetry> GpuTelemetry::sample() const {
                 sample.power_watts = static_cast<double>(milliwatts) / 1000.0;
             }
         }
+        // The limit the driver actually holds the board to -- the user limit narrowed by the
+        // thermal and locked limits -- is what a percent-of-limit bar has to be measured against.
         if (nvml_->power_limit != nullptr) {
             unsigned int milliwatts = 0;
             if (nvml_->power_limit(handle.device, &milliwatts) == kNvmlSuccess) {
                 sample.power_limit_watts = static_cast<double>(milliwatts) / 1000.0;
             }
         }
-        // NVML counts board energy in microjoules since the driver loaded; joules are what a
-        // dashboard integrates and what the Prometheus series name says.
+        // nvmlDeviceGetTotalEnergyConsumption counts millijoules since the driver was last
+        // reloaded, not microseconds, so a joule is a thousand of them. Getting this wrong moves
+        // the counter by 1000x, and the same call's power reading then looks a thousand times
+        // bigger than the energy accumulated over hours of uptime.
         if (nvml_->energy != nullptr) {
-            unsigned long long microjoules = 0;
-            if (nvml_->energy(handle.device, &microjoules) == kNvmlSuccess) {
-                sample.energy_joules = static_cast<double>(microjoules) / 1e6;
+            unsigned long long millijoules = 0;
+            if (nvml_->energy(handle.device, &millijoules) == kNvmlSuccess) {
+                sample.energy_joules = static_cast<double>(millijoules) / 1000.0;
             }
         }
         if (nvml_->pcie_generation != nullptr) {
-            int generation = 0;
+            unsigned int generation = 0;
             if (nvml_->pcie_generation(handle.device, &generation) == kNvmlSuccess && generation > 0) {
-                sample.pcie_link_generation = generation;
+                sample.pcie_link_generation = static_cast<int>(generation);
             }
         }
         if (nvml_->pcie_width != nullptr) {
-            int width = 0;
+            unsigned int width = 0;
             if (nvml_->pcie_width(handle.device, &width) == kNvmlSuccess && width > 0) {
-                sample.pcie_link_width = width;
+                sample.pcie_link_width = static_cast<int>(width);
             }
         }
         if (nvml_->clock != nullptr) {

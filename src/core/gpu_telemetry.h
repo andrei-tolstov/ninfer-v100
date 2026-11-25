@@ -15,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer {
@@ -34,14 +35,26 @@ struct DeviceTelemetry {
     std::optional<int> sm_clock_mhz;
 };
 
+// The two spellings one PCI slot gets from the two libraries, compared as what they mean. CUDA
+// prints the bus id of cudaDeviceGetPCIBusId as "0000:3b:00.0" and NVML prints
+// nvmlPciInfo_t::busId as "00000000:3B:00.0": same slot, different case and different field
+// widths. So the comparison is per field -- domain, bus, device and function -- once the case and
+// the leading zeros that only say how wide the printer padded are dropped. An id that does not
+// parse, the empty id a failed read leaves behind, matches nothing: half a bus id must not pick a
+// device out of the pool.
+[[nodiscard]] bool bus_ids_match(std::string_view cuda_bus_id, std::string_view nvml_bus_id) noexcept;
+
 // One NVML session over the devices a process runs on. Handles resolve once, in the constructor,
-// through each CUDA device's PCI bus id, so the CUDA order the Engine chose stays the order reported
-// and a sample costs nothing but NVML calls. Call sample() from one thread: the handles are used
+// by matching each CUDA device's PCI bus id against the devices NVML enumerates, so the CUDA order
+// the Engine chose stays the order reported and a sample costs nothing but NVML calls. A repeated
+// or impossible index is dropped there rather than reported twice, and a device whose slot NVML does
+// not name stays a slot with no readings. Call sample() from one thread: the handles are used
 // without a lock, and its only caller is the serve telemetry sampler.
 class GpuTelemetry {
 public:
     // Never throws. Without NVML the object stays unavailable and sample() returns one entry per
-    // requested index with only that index filled in.
+    // accepted index with only that index filled in. The accepted indices are the requested ones
+    // without the negatives and without repeats, and every index it dropped is named in report().
     explicit GpuTelemetry(std::span<const int> devices);
     ~GpuTelemetry();
 

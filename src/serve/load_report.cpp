@@ -38,10 +38,18 @@ Json optional_json(const std::optional<T>& value) {
     return value.has_value() ? Json(*value) : Json(nullptr);
 }
 
+// A window is up to three hundred points per series and the page reads every one of them on each
+// poll, so the points are constructed in the array instead of built beside it and moved in.
 template <typename T>
 Json optional_series(const std::vector<std::optional<T>>& series) {
     Json out = Json::array();
-    for (const std::optional<T>& value : series) { out.push_back(optional_json(value)); }
+    for (const std::optional<T>& value : series) {
+        if (value.has_value()) {
+            out.emplace_back(*value);
+        } else {
+            out.push_back(nullptr);
+        }
+    }
     return out;
 }
 

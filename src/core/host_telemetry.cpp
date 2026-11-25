@@ -4,17 +4,18 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 
 namespace ninfer {
 namespace {
 
 #if defined(__linux__)
 
-// /proc/stat's aggregate line: "cpu  user nice system idle iowait irq softirq steal ...", in ticks
-// of an unspecified but fixed clock. Only the ratio of two reads matters, so the tick length never
-// has to be known.
-bool read_cpu_totals(std::uint64_t& busy, std::uint64_t& total) {
-    std::FILE* file = std::fopen("/proc/stat", "r");
+// The aggregate cpu line of a stat file: "cpu  user nice system idle iowait irq softirq steal ...",
+// in ticks of an unspecified but fixed clock. Only the ratio of two reads matters, so the tick
+// length never has to be known.
+bool read_cpu_totals(const std::string& path, std::uint64_t& busy, std::uint64_t& total) {
+    std::FILE* file = std::fopen(path.c_str(), "r");
     if (file == nullptr) { return false; }
     std::array<char, 512> line{};
     const bool parsed = std::fgets(line.data(), static_cast<int>(line.size()), file) != nullptr;
@@ -28,8 +29,11 @@ bool read_cpu_totals(std::uint64_t& busy, std::uint64_t& total) {
                                                &values[4], &values[5], &values[6], &values[7],
                                                &values[8], &values[9]);
     if (counts < 4) { return false; }
-    // Everything the CPU spent doing something, idle and waiting excluded. guest time is already
-    // counted inside user by the kernel, so it is not added again.
+    //   busy = user + nice + system + irq + softirq + steal = total - (idle + iowait)
+    // Idle and iowait are the only ticks the CPU was not working through; guest time is already
+    // counted inside user by the kernel, so it is not added again. steal stays in busy on purpose:
+    // a vCPU the hypervisor took away was not available to this machine, which is load an operator
+    // has to see, not an idle core.
     const std::uint64_t idle = values[3] + values[4];
     std::uint64_t all        = 0;
     for (int index = 0; index < counts && index < 8; ++index) { all += values[index]; }
@@ -39,10 +43,10 @@ bool read_cpu_totals(std::uint64_t& busy, std::uint64_t& total) {
     return true;
 }
 
-// /proc/meminfo's MemTotal and MemAvailable, in kilobytes: used is the difference, which is what an
-// operator means by "how much RAM is gone" -- reclaimable cache is not gone.
-bool read_memory(std::uint64_t& used, std::uint64_t& total) {
-    std::FILE* file = std::fopen("/proc/meminfo", "r");
+// MemTotal and MemAvailable of a meminfo file, in kilobytes: used is the difference, which is what
+// an operator means by "how much RAM is gone" -- reclaimable cache is not gone.
+bool read_memory(const std::string& path, std::uint64_t& used, std::uint64_t& total) {
+    std::FILE* file = std::fopen(path.c_str(), "r");
     if (file == nullptr) { return false; }
     std::array<char, 256> line{};
     std::uint64_t total_kib     = 0;
@@ -61,6 +65,9 @@ bool read_memory(std::uint64_t& used, std::uint64_t& total) {
         if (have_total && have_available) { break; }
     }
     std::fclose(file);
+    // MemAvailable is the only field that says how much RAM is really free for use: MemFree alone
+    // would call a machine that spends most of its RAM on reclaimable cache nearly full. A file
+    // without it -- an old kernel, a truncated read -- says nothing instead of guessing.
     if (!have_total || !have_available || total_kib < available_kib) { return false; }
     total = total_kib * 1024ULL;
     used  = (total_kib - available_kib) * 1024ULL;
@@ -71,19 +78,25 @@ bool read_memory(std::uint64_t& used, std::uint64_t& total) {
 
 } // namespace
 
-HostTelemetry::HostTelemetry() = default;
+HostTelemetry::HostTelemetry(std::string proc_root) : proc_root_(std::move(proc_root)) {}
 
 HostTelemetrySample HostTelemetry::sample() {
     HostTelemetrySample sample;
 #if defined(__linux__)
     std::uint64_t busy  = 0;
     std::uint64_t total = 0;
-    if (read_cpu_totals(busy, total)) {
-        if (have_previous_ && total > previous_total_ticks_) {
+    if (read_cpu_totals(proc_root_ + "/stat", busy, total)) {
+        // Both counters only ever move forward, so a read that went backwards -- a counter reset, a
+        // tree that is not the one the last tick came from -- has no interval to measure and stays
+        // empty instead of inventing a percentage from a negative delta.
+        if (have_previous_ && busy >= previous_busy_ticks_ && total > previous_total_ticks_) {
             const std::uint64_t busy_delta  = busy - previous_busy_ticks_;
             const std::uint64_t total_delta = total - previous_total_ticks_;
-            sample.cpu_utilization_percent =
+            const double percent =
                 100.0 * static_cast<double>(busy_delta) / static_cast<double>(total_delta);
+            // busy is part of total, so a delta larger than the whole interval is arithmetic that
+            // does not come from one kernel; a panel would draw it past its axis.
+            if (percent >= 0.0 && percent <= 100.0) { sample.cpu_utilization_percent = percent; }
         }
         previous_busy_ticks_  = busy;
         previous_total_ticks_ = total;
@@ -91,7 +104,7 @@ HostTelemetrySample HostTelemetry::sample() {
     }
     std::uint64_t used  = 0;
     std::uint64_t ram   = 0;
-    if (read_memory(used, ram)) {
+    if (read_memory(proc_root_ + "/meminfo", used, ram)) {
         sample.memory_used_bytes  = used;
         sample.memory_total_bytes = ram;
     }
