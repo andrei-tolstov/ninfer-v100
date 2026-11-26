@@ -846,16 +846,17 @@ text.
 
 That snapshot is not a small document: on a server with one device whose history is full, `GET`
 `/stats` answers about 42 kB -- 42 351 B measured on a V100 with its history full, the 300 samples
-and 24 recent requests the caps allow -- and about 35 kB of that is the history arrays the page
-plots. The figure was measured on the running server, so it follows how many recent requests the
-server happens to hold and how long its numbers print. A scrape of `/metrics` carries the current
-readings and no history (about 13.4 KiB and under 0.1 ms to render for eight devices), so
-`/metrics` is the route for anything that polls on a schedule -- a Prometheus scrape, an alert rule
--- while `/stats` is what the page reads once a second to draw a window it could not rebuild from
-samples it was not given. The page's own three files are compiled in and served as they are, with
-no compressed copy in the build: 53 541 B, of 38 836 B of script, 7 759 B of style and 6 946 B of
-page. That is accepted on purpose -- one browser opens one diagnostic once, and what repeats after
-it is the poll of the readings, not these files.
+and 24 recent requests the caps allow -- Rendering that window for one device -- the same 300
+samples and 24 requests -- fills about 25 kB with the history arrays the page plots and about 8 kB
+with the recent-request list, the rest being the server's own counters. The total was measured on
+the running server, so it follows how many recent requests that server holds and how long its
+numbers print. A scrape of `/metrics` carries the current readings and no history (about 13.4 KiB
+and under 0.1 ms to render for eight devices), so `/metrics` is the route for anything that polls
+on a schedule -- a Prometheus scrape, an alert rule -- while `/stats` is what the page reads once a
+second to draw a window it could not rebuild from samples it was not given. The page's own three
+files are compiled in and served as they are, with no compressed copy in the build: 53 541 B, of 38
+836 B of script, 7 759 B of style and 6 946 B of page. That is accepted on purpose -- one browser
+opens one diagnostic once, and what repeats after it is the poll of the readings, not these files.
 
 ```bash
 curl -H "Authorization: Bearer local-secret" http://127.0.0.1:8081/stats | jq .hardware
