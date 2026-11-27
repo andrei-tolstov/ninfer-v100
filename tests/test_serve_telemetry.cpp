@@ -71,7 +71,8 @@ int main() {
                           "a host or engine history series is not aligned with the sample times");
         if (history.gpu.size() == devices.size()) {
             failures += check(history.gpu[0].utilization_percent.size() == history.t.size() &&
-                                  history.gpu[0].memory_used_bytes.size() == history.t.size(),
+                                  history.gpu[0].memory_used_bytes.size() == history.t.size() &&
+                                  history.gpu[0].pcie_utilization_percent.size() == history.t.size(),
                               "a device history series is not aligned with the sample times");
         }
         failures += check(history.decode_tokens_per_second.back().has_value() &&

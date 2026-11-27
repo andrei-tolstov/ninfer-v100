@@ -156,6 +156,9 @@ int main() {
     live.memory_total_bytes  = 24998000000ULL;
     live.pcie_link_generation = 4;
     live.pcie_link_width      = 16;
+    live.pcie_tx_bytes_per_second = 2.0e9;
+    live.pcie_rx_bytes_per_second = 1.0e9;
+    live.pcie_utilization_percent = 6.3;
     live.sm_clock_mhz         = 1700;
     ninfer::DeviceTelemetry silent;
     silent.index = 1;
@@ -268,6 +271,9 @@ int main() {
     second.energy_joules             = 987654.0;
     second.pcie_link_generation      = 3;
     second.pcie_link_width           = 8;
+    second.pcie_tx_bytes_per_second  = 1.5e9;
+    second.pcie_rx_bytes_per_second  = 0.0;
+    second.pcie_utilization_percent  = 19.0;
     second.sm_clock_mhz              = 900;
     MonitorFacts two_cards = monitor;
     two_cards.devices                = {live, second};
@@ -279,6 +285,14 @@ int main() {
     failures += check(header_lines(pair, "# TYPE ninfer:gpu_utilization_percent ") == 1 &&
                           header_lines(pair, "# TYPE ninfer:gpu_temperature_celsius ") == 1,
                       "one device family was described twice in one scrape");
+    failures += check(pair_values.at("ninfer:gpu_pcie_utilization_percent{gpu=\"1\"}") == 19.0 &&
+                          pair_values.at("ninfer:gpu_pcie_rx_bytes_per_second{gpu=\"1\"}") == 0.0 &&
+                          pair_values.at("ninfer:gpu_pcie_utilization_percent{gpu=\"0\"}") == 6.3 &&
+                          at("ninfer:gpu_pcie_tx_bytes_per_second{gpu=\"0\"}") == 2.0e9,
+                      "the PCIe link families did not reach the scrape with their card");
+    failures += check(header_lines(pair, "# TYPE ninfer:gpu_pcie_utilization_percent ") == 1 &&
+                          header_lines(pair, "# TYPE ninfer:gpu_pcie_tx_bytes_per_second ") == 1,
+                      "a PCIe link family was described twice in one scrape");
     const std::vector<std::string> defects = family_block_defects(pair);
     for (const std::string& defect : defects) { std::cerr << "scrape shape: " << defect << '\n'; }
     failures += check(defects.empty(),
@@ -317,6 +331,8 @@ int main() {
     // Nothing sampled: no machine sample is invented, while the age of the last one is still there
     // so a stalled sampler is visible instead of looking like an idle machine.
     failures += check(empty.count("ninfer:gpu_utilization_percent") == 0 &&
+                          empty.count("ninfer:gpu_pcie_utilization_percent") == 0 &&
+                          empty.count("ninfer:gpu_pcie_tx_bytes_per_second") == 0 &&
                           empty.count("ninfer:host_cpu_utilization_percent") == 0,
                       "an empty snapshot invented a machine reading");
     failures += check(empty.count("ninfer:telemetry_sample_age_seconds") == 1,

@@ -67,6 +67,12 @@ Json hardware_report(const MonitorFacts& monitor) {
                              {"energy_joules", optional_json(device.energy_joules)},
                              {"pcie_link_generation", optional_json(device.pcie_link_generation)},
                              {"pcie_link_width", optional_json(device.pcie_link_width)},
+                             {"pcie_tx_bytes_per_second",
+                              optional_json(device.pcie_tx_bytes_per_second)},
+                             {"pcie_rx_bytes_per_second",
+                              optional_json(device.pcie_rx_bytes_per_second)},
+                             {"pcie_utilization_percent",
+                              optional_json(device.pcie_utilization_percent)},
                              {"sm_clock_mhz", optional_json(device.sm_clock_mhz)}});
     }
     return Json{{"sample_age_seconds", monitor.sample_age_seconds},
@@ -86,7 +92,9 @@ Json history_report(const MonitorHistory& history) {
                              {"utilization_percent", optional_series(device.utilization_percent)},
                              {"temperature_celsius", optional_series(device.temperature_celsius)},
                              {"power_watts", optional_series(device.power_watts)},
-                             {"memory_used_bytes", optional_series(device.memory_used_bytes)}});
+                             {"memory_used_bytes", optional_series(device.memory_used_bytes)},
+                             {"pcie_utilization_percent",
+                              optional_series(device.pcie_utilization_percent)}});
     }
     return Json{{"interval_seconds", history.interval_seconds},
                 {"t", history.t},

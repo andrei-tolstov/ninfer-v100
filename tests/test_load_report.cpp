@@ -240,6 +240,11 @@ int main() {
     device.memory_total_bytes  = 24998000000ULL;
     device.temperature_celsius = 55.0;
     device.power_watts         = 210.5;
+    device.pcie_link_generation     = 4;
+    device.pcie_link_width          = 16;
+    device.pcie_tx_bytes_per_second = 2.0e9;
+    device.pcie_rx_bytes_per_second = 1.0e9;
+    device.pcie_utilization_percent = 6.3;
     ninfer::DeviceTelemetry silent;
     silent.index = 1;
     monitor.devices = {device, silent};
@@ -254,6 +259,7 @@ int main() {
     DeviceHistory device_window;
     device_window.index                = 0;
     device_window.utilization_percent  = {10.0, std::nullopt, 30.0};
+    device_window.pcie_utilization_percent = {0.4, 1.2, std::nullopt};
     window.gpu = {device_window};
     monitor.history = window;
 
@@ -292,6 +298,16 @@ int main() {
                           monitored.at("hardware").at("gpu")[1].at("memory_used_bytes").is_null() &&
                           monitored.at("hardware").at("gpu")[1].at("temperature_celsius").is_null(),
                       "a device the driver does not answer for was reported as a zero");
+    // The link traffic and the share of it: a page that had to divide megabytes by a link width to
+    // answer "is this card saturating its slot" gets the share from the report instead.
+    failures += check(monitored.at("hardware").at("gpu")[0].at("pcie_tx_bytes_per_second") == 2.0e9 &&
+                          monitored.at("hardware").at("gpu")[0].at("pcie_rx_bytes_per_second") == 1.0e9 &&
+                          monitored.at("hardware").at("gpu")[0].at("pcie_utilization_percent") == 6.3,
+                      "the stats report lost the PCIe link traffic");
+    failures += check(monitored.at("hardware").at("gpu")[1].at("pcie_tx_bytes_per_second").is_null() &&
+                          monitored.at("hardware").at("gpu")[1]
+                              .at("pcie_utilization_percent").is_null(),
+                      "a device with no link counters was reported as a link at rest");
     failures += check(monitored.at("hardware").at("cpu").at("utilization_percent") == 12.5 &&
                           monitored.at("hardware").at("ram").at("used_bytes") == (8ULL << 30) &&
                           monitored.at("hardware").at("ram").at("total_bytes") == (32ULL << 30),
@@ -308,6 +324,11 @@ int main() {
                           monitored.at("history").at("gpu")[0].at("utilization_percent")[1].is_null() &&
                           monitored.at("history").at("gpu")[0].at("utilization_percent")[2] == 30.0,
                       "the per-device history series were not kept apart by index");
+    failures += check(monitored.at("history").at("gpu")[0].at("pcie_utilization_percent").size() == 3 &&
+                          monitored.at("history").at("gpu")[0].at("pcie_utilization_percent")[1] == 1.2 &&
+                          monitored.at("history").at("gpu")[0]
+                              .at("pcie_utilization_percent")[2].is_null(),
+                      "the PCIe history series lost a sample or turned its gap into a zero");
     failures += check(monitored.at("requests").at("recent").size() == 2 &&
                           monitored.at("requests").at("recent")[0].at("request_id") == 7 &&
                           monitored.at("requests").at("recent")[0].at("outcome") == "done" &&

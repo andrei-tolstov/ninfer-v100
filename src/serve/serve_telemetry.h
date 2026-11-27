@@ -50,6 +50,7 @@ struct DeviceHistorySample {
     std::optional<double> temperature_celsius;
     std::optional<double> power_watts;
     std::optional<std::uint64_t> memory_used_bytes;
+    std::optional<double> pcie_utilization_percent;
 };
 
 struct HistorySample {

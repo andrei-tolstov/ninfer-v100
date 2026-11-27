@@ -58,6 +58,7 @@ struct DeviceHistory {
     std::vector<std::optional<double>> temperature_celsius;
     std::vector<std::optional<double>> power_watts;
     std::vector<std::optional<std::uint64_t>> memory_used_bytes;
+    std::vector<std::optional<double>> pcie_utilization_percent;
 };
 
 // The window of past ticks; every series the same length as the time series.

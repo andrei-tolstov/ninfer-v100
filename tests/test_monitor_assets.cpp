@@ -687,6 +687,11 @@ int main() {
         loud.memory_total_bytes  = 24998000000ULL;
         loud.temperature_celsius = 55.0;
         loud.power_watts         = 210.5;
+        loud.pcie_link_generation     = 4;
+        loud.pcie_link_width          = 16;
+        loud.pcie_tx_bytes_per_second = 2.0e9;
+        loud.pcie_rx_bytes_per_second = 1.0e9;
+        loud.pcie_utilization_percent = 6.3;
         ninfer::DeviceTelemetry silent;
         silent.index = 1;
         monitor.devices            = {loud, silent};
@@ -708,6 +713,7 @@ int main() {
         device_window.temperature_celsius = {50.0, 51.0, std::nullopt};
         device_window.power_watts         = {200.0, std::nullopt, 220.0};
         device_window.memory_used_bytes   = {1ULL << 30, std::nullopt, 2ULL << 30};
+        device_window.pcie_utilization_percent = {0.4, std::nullopt, 1.2};
         window.gpu                        = {device_window};
         monitor.history                   = window;
 

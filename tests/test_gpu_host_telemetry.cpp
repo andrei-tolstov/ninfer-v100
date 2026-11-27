@@ -3,6 +3,8 @@
 
 #include <array>
 #include <chrono>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -54,6 +56,23 @@ bool plausible(const ninfer::DeviceTelemetry& device) {
     if (device.pcie_link_width && (*device.pcie_link_width < 1 || *device.pcie_link_width > 16)) {
         return false;
     }
+    // A link counter is a rate: a negative one has no meaning, and one past the widest link any
+    // generation builds has the wrong units -- NVML answers KB/s, and a field that kept them or read
+    // them as bytes still prints a number a panel would draw.
+    if (device.pcie_tx_bytes_per_second &&
+        (*device.pcie_tx_bytes_per_second < 0.0 || *device.pcie_tx_bytes_per_second > 2.0e11)) {
+        return false;
+    }
+    if (device.pcie_rx_bytes_per_second &&
+        (*device.pcie_rx_bytes_per_second < 0.0 || *device.pcie_rx_bytes_per_second > 2.0e11)) {
+        return false;
+    }
+    // The share is taken against the link the same reading named, so it can run over 100 only by a
+    // transient (a link that retrained between the two driver calls), never by a factor.
+    if (device.pcie_utilization_percent &&
+        (*device.pcie_utilization_percent < 0.0 || *device.pcie_utilization_percent > 200.0)) {
+        return false;
+    }
     if (device.memory_used_bytes && device.memory_total_bytes &&
         *device.memory_used_bytes > *device.memory_total_bytes) {
         return false;
@@ -97,6 +116,43 @@ int main() {
                       "an id without a function matched a complete one");
     failures += check(!ninfer::bus_ids_match("0000:3b:00.0", "nonsense"),
                       "a word matched a bus id");
+
+    // What a link of each shape carries one way is a fact of the PCIe spec, and it is the denominator
+    // of every PCIe share the monitor prints: a lane runs at 2.5, 5, 8, 16, 32 and 64 GT/s by
+    // generation -- a step of 8/5 into generation 3, doubling only from there -- of
+    // which 8/10 reaches the payload through generation 2 and 128/130 from generation 3. The shapes
+    // named here are the slots this engine runs on: a V100 in a gen 3 x16 slot, an
+    // RTX 3090 in gen 4 x16, a card trained down to x8.
+    struct LinkShape {
+        int generation;
+        int width;
+        double bytes_per_second;
+    };
+    const LinkShape links[] = {
+        {1, 16, 4.0e9},
+        {2, 16, 8.0e9},
+        {3, 16, 15.7538e9},
+        {3, 8, 7.8769e9},
+        {4, 16, 31.5077e9},
+        {4, 4, 7.8769e9},
+        {5, 16, 63.0154e9},
+        {6, 16, 126.0308e9},
+    };
+    for (const LinkShape& link : links) {
+        const std::optional<double> capacity =
+            ninfer::pcie_link_bytes_per_second(link.generation, link.width);
+        failures += check(capacity.has_value() &&
+                              std::abs(*capacity - link.bytes_per_second) <=
+                                  link.bytes_per_second * 0.0001,
+                          "a PCIe link of a known generation and width was given the wrong capacity");
+    }
+    // A denominator this table does not name is no share at all: inventing one for a generation the
+    // table has not been updated for would print a utilization the link does not have.
+    failures += check(!ninfer::pcie_link_bytes_per_second(0, 16).has_value() &&
+                          !ninfer::pcie_link_bytes_per_second(7, 16).has_value() &&
+                          !ninfer::pcie_link_bytes_per_second(3, 0).has_value() &&
+                          !ninfer::pcie_link_bytes_per_second(3, 32).has_value(),
+                      "a link this table does not name was given a capacity anyway");
 
     // The pairing resolve() does, tested on its own: match_slot takes the slots and one CUDA bus
     // id, so
@@ -159,6 +215,26 @@ int main() {
                                       "the energy counter is below the instantaneous power, so one "
                                       "of the two units is wrong");
                 }
+            }
+            // The PCIe share has to be the traffic over the link that same reading named, in SI units
+            // on both sides. NVML answers KB/s, so a field that kept the kilobytes still prints a
+            // share that looks plausible beside a traffic figure a thousand times too small.
+            for (const ninfer::DeviceTelemetry& device : readings) {
+                if (!device.pcie_utilization_percent || !device.pcie_link_generation ||
+                    !device.pcie_link_width ||
+                    (!device.pcie_tx_bytes_per_second && !device.pcie_rx_bytes_per_second)) {
+                    continue;
+                }
+                const std::optional<double> capacity = ninfer::pcie_link_bytes_per_second(
+                    *device.pcie_link_generation, *device.pcie_link_width);
+                if (!capacity.has_value() || *capacity <= 0.0) { continue; }
+                const double busiest =
+                    std::max(device.pcie_tx_bytes_per_second.value_or(0.0),
+                             device.pcie_rx_bytes_per_second.value_or(0.0));
+                const double expected  = busiest / *capacity * 100.0;
+                const double tolerance = std::max(0.001, expected * 0.001);
+                failures += check(std::abs(*device.pcie_utilization_percent - expected) <= tolerance,
+                                  "the PCIe share is not the reported traffic over the reported link");
             }
         }
     }

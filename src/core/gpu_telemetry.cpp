@@ -39,10 +39,14 @@ using PowerFn    = NvmlReturn (*)(NvmlDevice, unsigned int*);
 using EnergyFn   = NvmlReturn (*)(NvmlDevice, unsigned long long*);
 using LinkFn     = NvmlReturn (*)(NvmlDevice, unsigned int*);
 using ClockFn    = NvmlReturn (*)(NvmlDevice, int, unsigned int*);
+using TrafficFn  = NvmlReturn (*)(NvmlDevice, unsigned int, unsigned int*);
 
 constexpr NvmlReturn kNvmlSuccess       = 0;
 constexpr int kNvmlTemperatureGpu       = 0;
 constexpr int kNvmlClockSm              = 1;
+// nvmlPcieUtilCounter_t: which direction of the link to count, as the card sees it.
+constexpr unsigned int kNvmlPcieCounterTx = 0;
+constexpr unsigned int kNvmlPcieCounterRx = 1;
 constexpr unsigned int kNameBufferBytes = 96;
 // NVML's own buffer sizes for a PCI bus id: the wide spelling nvmlDeviceGetPciInfo_v3 writes and
 // the legacy one that shares the record. cudaDeviceGetPCIBusId asks for the same width.
@@ -144,6 +148,20 @@ void* match_slot(std::span<const NvmlSlot> slots, std::string_view cuda_bus_id) 
     return nullptr;
 }
 
+std::optional<double> pcie_link_bytes_per_second(const int generation, const int width) noexcept {
+    // The line rate per lane is not a doubling from generation 1: the generations are 2.5, 5, 8, 16, 32
+    // and 64 GT/s, the jump to generation 3 being a step of 8/5 rather than a shift. Only from
+    // generation 3 does doubling resume, which is why the rates are named rather than computed.
+    // What reaches the payload of that line rate is 8/10 through generation 2 (8b/10b) and 128/130
+    // from generation 3 (128b/130b).
+    constexpr double kGatransfersPerLane[] = {2.5, 5.0, 8.0, 16.0, 32.0, 64.0};
+    if (generation < 1 || generation > 6 || width < 1 || width > 16) { return std::nullopt; }
+    const double per_lane_gatransfers =
+        kGatransfersPerLane[static_cast<std::size_t>(generation - 1)];
+    const double carried              = generation <= 2 ? 0.8 : 128.0 / 130.0;
+    return per_lane_gatransfers * 1.0e9 / 8.0 * carried * static_cast<double>(width);
+}
+
 struct GpuTelemetry::Nvml {
     ~Nvml() {
         if (initialized && shutdown != nullptr) { shutdown(); }
@@ -176,6 +194,7 @@ struct GpuTelemetry::Nvml {
     EnergyFn energy      = nullptr;
     LinkFn pcie_generation = nullptr;
     LinkFn pcie_width      = nullptr;
+    TrafficFn pcie_traffic   = nullptr;
     ClockFn clock            = nullptr;
 };
 
@@ -223,6 +242,7 @@ std::shared_ptr<GpuTelemetry::Nvml> GpuTelemetry::load_nvml(std::vector<std::str
     nvml->energy        = load_symbol<EnergyFn>(library, "nvmlDeviceGetTotalEnergyConsumption");
     nvml->pcie_generation = load_symbol<LinkFn>(library, "nvmlDeviceGetCurrPcieLinkGeneration");
     nvml->pcie_width      = load_symbol<LinkFn>(library, "nvmlDeviceGetCurrPcieLinkWidth");
+    nvml->pcie_traffic    = load_symbol<TrafficFn>(library, "nvmlDeviceGetPcieThroughput");
     nvml->clock         = load_symbol<ClockFn>(library, "nvmlDeviceGetClockInfo");
 
     // The session, the shutdown and the walk that names each device are what every reading depends
@@ -388,6 +408,42 @@ std::vector<DeviceTelemetry> GpuTelemetry::sample() const {
             unsigned int width = 0;
             if (nvml_->pcie_width(handle.device, &width) == kNvmlSuccess && width > 0) {
                 sample.pcie_link_width = static_cast<int>(width);
+            }
+        }
+        // nvmlDeviceGetPcieThroughput answers with KB/s counted over a 20 ms window of the link, one
+        // direction per call: tx is what the card sent, rx what it received. NVML's KB is 1000 bytes,
+        // so the fields stay bytes per second like every other byte count here. The counter is missing
+        // on some drivers and refused under a vGPU, which leaves both directions empty.
+        if (nvml_->pcie_traffic != nullptr) {
+            unsigned int kilobytes = 0;
+            const NvmlReturn sent =
+                nvml_->pcie_traffic(handle.device, kNvmlPcieCounterTx, &kilobytes);
+            if (sent == kNvmlSuccess) {
+                sample.pcie_tx_bytes_per_second = static_cast<double>(kilobytes) * 1000.0;
+            }
+            kilobytes = 0;
+            const NvmlReturn received =
+                nvml_->pcie_traffic(handle.device, kNvmlPcieCounterRx, &kilobytes);
+            if (received == kNvmlSuccess) {
+                sample.pcie_rx_bytes_per_second = static_cast<double>(kilobytes) * 1000.0;
+            }
+        }
+        // Traffic alone does not say whether the bus is tight: 2 GB/s saturates a gen 3 x8 link and
+        // is idle on a gen 5 x16. The share is therefore taken against the link this same tick
+        // reported being trained to, and it is the busier direction that is reported -- the two run
+        // on their own capacity each, so the busier one is what a reader asks about and the share
+        // cannot pass 100 while the counters and the trained link agree.
+        if (sample.pcie_tx_bytes_per_second.has_value() ||
+            sample.pcie_rx_bytes_per_second.has_value()) {
+            const double busiest =
+                std::max(sample.pcie_tx_bytes_per_second.value_or(0.0),
+                         sample.pcie_rx_bytes_per_second.value_or(0.0));
+            if (sample.pcie_link_generation.has_value() && sample.pcie_link_width.has_value()) {
+                const std::optional<double> capacity = pcie_link_bytes_per_second(
+                    *sample.pcie_link_generation, *sample.pcie_link_width);
+                if (capacity.has_value() && *capacity > 0.0) {
+                    sample.pcie_utilization_percent = busiest / *capacity * 100.0;
+                }
             }
         }
         if (nvml_->clock != nullptr) {

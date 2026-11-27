@@ -653,11 +653,13 @@ Alongside them it carries what the machine itself reports, from the sampler desc
 [Monitor](#monitor): `hardware` with the age of the last tick (`sample_age_seconds`), one `gpu` entry
 per device of `--devices` in that order (`index`, `name`, `utilization_percent`, `memory_used_bytes`
 and `memory_total_bytes`, `temperature_celsius`, `power_watts` and `power_limit_watts`,
-`energy_joules`, `pcie_link_generation`, `pcie_link_width`, `sm_clock_mhz`) and `cpu` and `ram` for
+`energy_joules`, `pcie_link_generation`, `pcie_link_width`, `pcie_tx_bytes_per_second`,
+`pcie_rx_bytes_per_second` and `pcie_utilization_percent`, `sm_clock_mhz`) and `cpu` and `ram` for
 the host; `history` with the last 300 one-second samples as parallel arrays of the same length
 (`t` in seconds since the epoch, then `cpu_utilization_percent`, `ram_used_bytes`,
 `decode_tokens_per_second`, `prefill_tokens_per_second`, `first_token_milliseconds`, `queue_depth`
-and a per-device `gpu` list matched by `index`); and `requests.recent`, the last 24 finished requests
+and a per-device `gpu` list matched by `index`, each entry carrying that device's own utilization,
+temperature, power, memory and PCIe-share series); and `requests.recent`, the last 24 finished requests
 newest first, with their protocol, model, outcome and finish reason, token counts, first-token and
 total milliseconds and finish time. A reading the driver or procfs did not give is `null`, never a
 zero; the same holds for the token counts of a request that ended before the Engine measured them --
@@ -822,6 +824,8 @@ they advance during a long request rather than at its completion, and their rati
 | `ninfer:gpu_power_watts{gpu}`, `ninfer:gpu_power_limit_watts{gpu}` | gauge | device power draw and its current limit |
 | `ninfer:gpu_energy_joules_total{gpu}` | counter | board energy in joules, since the driver loaded; a driver reload restarts the count, so graph its rate rather than its level |
 | `ninfer:gpu_pcie_link_generation{gpu}`, `ninfer:gpu_pcie_link_width{gpu}` | gauge | the link the device negotiated |
+| `ninfer:gpu_pcie_tx_bytes_per_second{gpu}`, `ninfer:gpu_pcie_rx_bytes_per_second{gpu}` | gauge | bytes per second over that link in each direction, from the card's side: what it sent and what it received, counted by the driver over the 20 ms before the tick |
+| `ninfer:gpu_pcie_utilization_percent{gpu}` | gauge | the busier of those two directions as a percent of what the negotiated link carries in one direction; absent where the driver refuses the traffic counters |
 | `ninfer:gpu_sm_clock_megahertz{gpu}` | gauge | SM clock |
 | `ninfer:host_cpu_utilization_percent` | gauge | CPU utilization over the last two procfs reads |
 | `ninfer:host_memory_used_bytes`, `ninfer:host_memory_total_bytes` | gauge | host memory |
@@ -837,7 +841,8 @@ than a zero, so a card that stopped answering is missing from the scrape;
 
 `GET /monitor` serves a monitoring page compiled into every `ninfer-serve` build, with its two files
 under `/monitor/`. It draws what `/stats` publishes -- the same readings `/metrics` carries -- in a
-browser: the devices' utilization, memory, temperature, power and negotiated PCIe link, the host's
+browser: the devices' utilization, memory, temperature, power and negotiated PCIe link with the
+traffic crossing it shown as a share of what that link carries, the host's
 CPU and memory, the Engine's token rates and queue depth, first-token time, and the requests that
 finished last. The page asks for the API key once and then polls `/health` and `/stats` like any
 other client, the first answered without a key and the second not; the page itself needs no key and
@@ -848,7 +853,9 @@ deployment that must not reveal even that a monitor exists runs behind a proxy t
 The readings come from one sampler on its own thread, once a second: the device driver for the
 devices, procfs for the host, and the counters the Engine already publishes for the rates. The driver
 is loaded at run time, so the build needs no vendor development files, and a card it cannot ask about
-is named in the server's startup report rather than drawn as idle. Answering a poll never calls the
+is named in the server's startup report rather than drawn as idle. The driver's link-traffic counters
+are refused on some setups -- a vGPU among them -- and then the PCIe share is missing on the page
+rather than inferred from the link width. Answering a poll never calls the
 driver, never reads procfs and never enters the Engine, so a server that is busy -- or wedged -- still
 answers the page that shows why. A reading that was not taken is missing (`null` in `/stats`, no
 sample in `/metrics`), never a zero. History holds the last 300 samples of that sampler; the sampler
@@ -862,14 +869,16 @@ That snapshot is not a small document: on a server with one device whose history
 and 24 recent requests the caps allow, plus the 893 B the waiting-request window adds when all 16
 of its `entries` are listed -- rendering that window for one device -- the same 300
 samples and 24 requests -- fills about 25 kB with the history arrays the page plots and about 8 kB
-with the recent-request list, the rest being the server's own counters. The total was measured on
+with the recent-request list, the rest being the server's own counters. A device's PCIe share costs
+about 4.6 kB of that document when its window is full, and one more family per device in `/metrics`.
+The total was measured on
 the running server, so it follows how many recent requests that server holds and how long its
-numbers print. A scrape of `/metrics` carries the current readings and no history (about 13.4 KiB
-and under 0.1 ms to render for eight devices), so `/metrics` is the route for anything that polls
+numbers print. A scrape of `/metrics` carries the current readings and no history (about 15.2 KiB
+and under 0.1 ms to render for eight devices with their PCIe link series), so `/metrics` is the route for anything that polls
 on a schedule -- a Prometheus scrape, an alert rule -- while `/stats` is what the page reads once a
 second to draw a window it could not rebuild from samples it was not given. The page's own four
-files are compiled in and served as they are, with no compressed copy in the build: 54 579 B, of
-39 766 B of script, 7 759 B of style, 6 755 B of page and 299 B of icon. That is accepted on purpose -- one browser
+files are compiled in and served as they are, with no compressed copy in the build: 55 769 B, of
+40 801 B of script, 7 914 B of style, 6 755 B of page and 299 B of icon. That is accepted on purpose -- one browser
 opens one diagnostic once, and what repeats after it is the poll of the readings, not these files.
 
 ```bash

@@ -131,6 +131,10 @@ th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;le
 td.num{font-variant-numeric:tabular-nums}
 tr.idle td{color:var(--muted)}
 
+.gpu-pcie{margin-top:10px;background:var(--panel);border:1px solid var(--border);
+  border-radius:8px;padding:8px 10px}
+.gpu-pcie .tile-v{font-size:20px}
+
 @media (max-width:1000px){
   .topbar{padding:10px 14px}
   main{padding:12px 12px 28px}

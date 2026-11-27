@@ -115,9 +115,10 @@ void ServeTelemetry::sample_once() {
         DeviceHistorySample entry;
         entry.index               = device.index;
         entry.utilization_percent = device.utilization_percent;
-        entry.temperature_celsius = device.temperature_celsius;
-        entry.power_watts         = device.power_watts;
-        entry.memory_used_bytes   = device.memory_used_bytes;
+        entry.temperature_celsius      = device.temperature_celsius;
+        entry.power_watts              = device.power_watts;
+        entry.memory_used_bytes        = device.memory_used_bytes;
+        entry.pcie_utilization_percent = device.pcie_utilization_percent;
         sample.gpu.push_back(std::move(entry));
     }
     sample.first_token_milliseconds = first_token_since_last_tick();
@@ -172,6 +173,7 @@ MonitorHistory build_window_series(std::span<const ninfer::DeviceTelemetry> devi
         series.temperature_celsius.reserve(window.size());
         series.power_watts.reserve(window.size());
         series.memory_used_bytes.reserve(window.size());
+        series.pcie_utilization_percent.reserve(window.size());
         history.gpu.push_back(std::move(series));
     }
     for (const HistorySample& sample : window) {
@@ -202,6 +204,8 @@ MonitorHistory build_window_series(std::span<const ninfer::DeviceTelemetry> devi
                 found != nullptr ? found->power_watts : std::nullopt);
             history.gpu[slot].memory_used_bytes.push_back(
                 found != nullptr ? found->memory_used_bytes : std::nullopt);
+            history.gpu[slot].pcie_utilization_percent.push_back(
+                found != nullptr ? found->pcie_utilization_percent : std::nullopt);
         }
     }
     return history;

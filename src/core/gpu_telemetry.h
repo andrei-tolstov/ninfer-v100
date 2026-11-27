@@ -1,7 +1,7 @@
 #pragma once
 
 // What the graphics devices report about themselves: utilization, memory, temperature, power,
-// board energy and the PCIe link. NVML belongs to the driver and is loaded at run time, the same
+// board energy, and the PCIe link with the traffic crossing it. NVML belongs to the driver and is loaded at run time, the same
 // route gpu_clock_floor.cpp takes, so the build needs no NVML headers and a host without the
 // driver still starts and simply reports nothing. A field NVML does not answer for -- an older
 // driver, a device it will not talk to, a board without an energy counter -- stays empty instead
@@ -32,8 +32,28 @@ struct DeviceTelemetry {
     std::optional<double> energy_joules;
     std::optional<int> pcie_link_generation;
     std::optional<int> pcie_link_width;
+    // What the driver counted on that link since the previous ask: bytes per second in each
+    // direction, from the card's side -- tx leaves it, rx arrives at it. The driver samples the link
+    // for 20 ms per read, so this is what the bus was doing when the tick asked, not the average of
+    // the second around it.
+    std::optional<double> pcie_tx_bytes_per_second;
+    std::optional<double> pcie_rx_bytes_per_second;
+    // That traffic against what the negotiated link carries in one direction: the busier of the two
+    // directions as a percent of pcie_link_bytes_per_second(). Empty when the driver counted nothing
+    // or named no link to measure the traffic against; a card at rest still answers 0.
+    std::optional<double> pcie_utilization_percent;
     std::optional<int> sm_clock_mhz;
 };
+
+// What one direction of a PCIe link of that generation and width can carry, in bytes per second: the
+// encoded line rate of one lane -- 2.5 GT/s at generation 1, 5 at generation 2, 8 at generation 3 and
+// doubling from there, carried 8b/10b through generation 2 and 128b/130b from generation 3 -- times the
+// number of lanes. The link is full
+// duplex, so this is what each direction gets on its own, and it is what the traffic counters above
+// are a share of. Empty for a generation or width this table does not name: a guessed denominator
+// would print a utilization the link does not have. Generation 6 adds forward error correction below
+// the encoding applied here, so its figure is a line rate rather than a goodput.
+[[nodiscard]] std::optional<double> pcie_link_bytes_per_second(int generation, int width) noexcept;
 
 // The two spellings one PCI slot gets from the two libraries, compared as what they mean. CUDA
 // prints the bus id of cudaDeviceGetPCIBusId as "0000:3b:00.0" and NVML prints

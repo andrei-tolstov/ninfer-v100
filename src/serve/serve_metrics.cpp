@@ -203,6 +203,26 @@ const DeviceFamily kDeviceFamilies[] = {
         const ninfer::DeviceTelemetry& device) {
          append_reading(out, name, labels, device.pcie_link_width);
      }},
+    // The link's traffic, and what that traffic is a share of: the counters alone cannot say whether
+    // 2 GB/s is a saturated gen 3 x8 slot or an idle gen 5 x16 one.
+    {"ninfer:gpu_pcie_tx_bytes_per_second", "gauge",
+     "Bytes per second the device sent over its PCIe link, sampled by the driver.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.pcie_tx_bytes_per_second);
+     }},
+    {"ninfer:gpu_pcie_rx_bytes_per_second", "gauge",
+     "Bytes per second the device received over its PCIe link, sampled by the driver.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.pcie_rx_bytes_per_second);
+     }},
+    {"ninfer:gpu_pcie_utilization_percent", "gauge",
+     "The busier PCIe direction as a percent of what the negotiated link carries one way.",
+     [](std::string& out, const char* name, const std::string& labels,
+        const ninfer::DeviceTelemetry& device) {
+         append_reading(out, name, labels, device.pcie_utilization_percent);
+     }},
     {"ninfer:gpu_sm_clock_megahertz", "gauge", "The current SM clock as the device reports it.",
      [](std::string& out, const char* name, const std::string& labels,
         const ninfer::DeviceTelemetry& device) {

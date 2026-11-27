@@ -98,6 +98,9 @@
   function clockText(mhz) {
     return isNum(mhz) ? num(mhz, 0) + " MHz" : DASH;
   }
+  function bytesRateText(value) {
+    return isNum(value) ? bytesText(value) + " /s" : DASH;
+  }
   function joulesText(value) {
     if (!isNum(value)) return DASH;
     const units = ["J", "kJ", "MJ", "GJ", "TJ"];
@@ -514,6 +517,21 @@
     big.appendChild(el("span", "tile-s", "utilization"));
     card.appendChild(big);
     card.appendChild(sparkNode(history ? listAt(history, "utilization_percent") : [], "s1"));
+
+    // The bus the card hangs off, as a share of what that link carries in one direction. A transfer
+    // rate on its own cannot say whether 2 GB/s is a saturated x8 slot or an idle x16 one, so the
+    // big figure is the share and the two directions the driver counted stay underneath it.
+    const rx = numberAt(device, "pcie_rx_bytes_per_second");
+    const tx = numberAt(device, "pcie_tx_bytes_per_second");
+    const pcie = el("div", "gpu-pcie");
+    pcie.appendChild(el("h4", "tile-k", "PCIe utilization"));
+    pcie.appendChild(el("p", "tile-v",
+      percentText(numberAt(device, "pcie_utilization_percent"), 1)));
+    pcie.appendChild(el("p", "tile-s", rx === null && tx === null
+      ? "the driver reports no link traffic"
+      : "rx " + bytesRateText(rx) + " \u00b7 tx " + bytesRateText(tx)));
+    pcie.appendChild(sparkNode(history ? listAt(history, "pcie_utilization_percent") : [], "s2"));
+    card.appendChild(pcie);
 
     const used = numberAt(device, "memory_used_bytes");
     const total = numberAt(device, "memory_total_bytes");
