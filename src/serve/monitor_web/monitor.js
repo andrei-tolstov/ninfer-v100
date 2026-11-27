@@ -170,7 +170,10 @@
     const track = el("div", "bar-track");
     const fill = el("div", "bar-fill" + (fillClass ? " " + fillClass : ""));
     const share = isNum(used) && isNum(total) && total > 0 ? (used / total) * 100 : null;
-    if (share !== null) fill.style.width = Math.min(100, share).toFixed(1) + "%";
+    // The width is set on every branch. .bar-fill carries a height and a colour but no width, so a
+    // fill nobody sized is a plain block div: it stretches to the whole track and reports a full bar
+    // beside a caption that says 0 / 0.
+    fill.style.width = share === null ? "0%" : Math.min(100, share).toFixed(1) + "%";
     track.appendChild(fill);
     block.appendChild(track);
     const meta = format(used) + " / " + format(total);
@@ -381,10 +384,9 @@
     const history = pick(stats, ["history"]) || {};
     put("scheduler-running", num(numberAt(stats, "requests", "running")));
     put("scheduler-running-note", "of " + num(numberAt(stats, "capacity", "max_concurrency")) + " lanes");
-    put("scheduler-waiting", num(numberAt(stats, "requests", "waiting")));
-    put("scheduler-waiting-note", "not admitted to a lane");
-    put("queue-depth", num(numberAt(stats, "queue", "depth")));
-    put("queue-depth-note", "waiting for admission");
+    const depth = numberAt(stats, "queue", "depth");
+    put("queue-depth", num(depth));
+    put("queue-depth-note", "not admitted to a lane");
     spark(node("queue-depth-spark"), listAt(history, "queue_depth"), "s3");
     put("admitted-value",
       num(numberAt(stats, "requests", "admitted")) + " / " + num(numberAt(stats, "requests", "peak_admitted")));
@@ -419,6 +421,12 @@
         " · " + secondsText(numberAt(entry, "wait_seconds"), 1)));
       entries.appendChild(chip);
     }
+    // The producer publishes at most RuntimeStats::kQueueReportCap of the waiting requests, so the
+    // chips are a window on the queue rather than the queue itself: counted by hand they understate
+    // how much is waiting.
+    put("queue-note", depth !== null && queue.length < depth
+      ? "first " + queue.length + " of " + num(depth) + " waiting"
+      : null);
   }
 
   function transferRows(rows, stats, block, label, unit) {
@@ -469,11 +477,14 @@
       if (!entry || typeof entry !== "object") continue;
       const draft = numberAt(entry, "draft_tokens");
       const kept = numberAt(entry, "draft_accepted_tokens");
-      if (draft === null && kept === null) continue;
+      // An unmeasured draft is null rather than zero, and it is not a request that drafted nothing:
+      // the window counts only the records that carry a draft figure, so both denominators below say
+      // how many requests this window actually measured.
+      if (draft === null) continue;
       seen += 1;
-      drafted += draft === null ? 0 : draft;
+      drafted += draft;
       accepted += kept === null ? 0 : kept;
-      if (draft !== null && draft > 0) draftedWith += 1;
+      if (draft > 0) draftedWith += 1;
     }
     const rate = drafted > 0 ? (accepted / drafted) * 100 : null;
     put("spec-drafted", drafted > 0 ? num(drafted) : DASH);
@@ -559,9 +570,11 @@
       if (!device || typeof device !== "object") continue;
       grid.appendChild(gpuCard(device, byIndex.get(numberAt(device, "index")) || null));
     }
-    const age = numberAt(stats, "hardware", "sample_age_seconds");
+    // sample_age_seconds is always a number: the tick that publishes the devices knows how old their
+    // readings are, so there is no snapshot here whose age the page would have to leave blank.
     put("device-note", devices.length + " device" + (devices.length === 1 ? "" : "s") +
-      (age === null ? "" : " · telemetry sampled " + secondsText(age, 1) + " ago"));
+      " · telemetry sampled " + secondsText(numberAt(stats, "hardware", "sample_age_seconds"), 1) +
+      " ago");
   }
 
   function renderHost(stats) {
@@ -694,7 +707,8 @@
     pill.textContent = STATES[state][1];
     node("server-model").textContent = textAt(stats, "model") || textAt(health, "model") || "";
     const parts = [];
-    const version = textAt(health, "version") || textAt(stats, "version");
+    // /health is the only producer of the version; /stats never carried this key.
+    const version = textAt(health, "version");
     if (version) parts.push(version);
     const up = numberAt(stats, "uptime_seconds");
     if (up !== null) parts.push("up " + uptimeText(up));

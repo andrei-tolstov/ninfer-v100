@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NInfer Monitor</title>
 <link rel="stylesheet" href="/monitor/monitor.css">
+<link rel="icon" href="/monitor/favicon.svg">
 </head>
 <body>
 
@@ -70,11 +71,6 @@
         <p class="tile-s" id="scheduler-running-note"></p>
       </article>
       <article class="tile">
-        <h3 class="tile-k">Waiting</h3>
-        <p class="tile-v" id="scheduler-waiting">&#8212;</p>
-        <p class="tile-s" id="scheduler-waiting-note"></p>
-      </article>
-      <article class="tile">
         <h3 class="tile-k">Queue depth</h3>
         <p class="tile-v" id="queue-depth">&#8212;</p>
         <p class="tile-s" id="queue-depth-note"></p>
@@ -86,15 +82,16 @@
         <p class="tile-s" id="admitted-note"></p>
       </article>
     </div>
-    <div class="stats stats-three" id="scheduler-stats"></div>
+    <div class="stats" id="scheduler-stats"></div>
     <h3 class="subtitle">Queue entries</h3>
     <div class="list" id="queue-entries"></div>
+    <p class="note" id="queue-note"></p>
   </section>
 
   <section class="panel" id="panel-kv" aria-labelledby="title-kv">
     <h2 class="title" id="title-kv">KV cache and state</h2>
     <div class="bars" id="kv-bars"></div>
-    <div class="stats stats-three" id="kv-stats"></div>
+    <div class="stats" id="kv-stats"></div>
   </section>
 
   <section class="panel" id="panel-speculation" aria-labelledby="title-speculation">
@@ -116,7 +113,7 @@
         <p class="tile-s" id="spec-rate-note"></p>
       </article>
     </div>
-    <div class="stats stats-three" id="spec-stats"></div>
+    <div class="stats" id="spec-stats"></div>
   </section>
 
   <section class="panel" id="panel-devices" aria-labelledby="title-devices">
@@ -147,11 +144,11 @@
   <section class="panel" id="panel-pressure" aria-labelledby="title-pressure">
     <h2 class="title" id="title-pressure">Cache pressure and reuse</h2>
     <h3 class="subtitle">Pressure</h3>
-    <div class="stats stats-three" id="pressure-stats"></div>
+    <div class="stats" id="pressure-stats"></div>
     <h3 class="subtitle">Reuse paths</h3>
-    <div class="stats stats-three" id="selection-stats"></div>
+    <div class="stats" id="selection-stats"></div>
     <h3 class="subtitle">Capture and state work</h3>
-    <div class="stats stats-three" id="capture-stats"></div>
+    <div class="stats" id="capture-stats"></div>
   </section>
 
   <section class="panel" id="panel-requests" aria-labelledby="title-requests">
