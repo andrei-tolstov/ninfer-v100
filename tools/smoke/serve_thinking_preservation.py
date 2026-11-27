@@ -51,7 +51,7 @@ def wait_for_server(base_url: str, process: subprocess.Popen[str], timeout: floa
         if process.poll() is not None:
             raise TestFailure(f"ninfer-serve exited during startup with code {process.returncode}")
         try:
-            if request_json(base_url, "GET", "/health") == {"status": "ok"}:
+            if request_json(base_url, "GET", "/health").get("status") == "ok":
                 return
         except TestFailure as error:
             last_error = error

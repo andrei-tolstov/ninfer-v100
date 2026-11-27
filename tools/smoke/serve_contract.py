@@ -76,7 +76,7 @@ def wait_for_health(base_url: str, timeout: float) -> None:
     last_error: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            if json_response(base_url, "GET", "/health") == {"status": "ok"}:
+            if json_response(base_url, "GET", "/health").get("status") == "ok":
                 return
         except (ContractError, urllib.error.URLError) as error:
             last_error = error
