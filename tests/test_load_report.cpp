@@ -204,6 +204,27 @@ int main() {
                           queued.at("entries")[0].at("wait_seconds") == 2.5 &&
                           queued.at("entries")[1].at("position") == 2,
                       "the stats report did not list the waiting requests in order");
+    // A queue past the report cap: the depth is the whole queue, only the first kQueueReportCap
+    // waiting requests are listed, and position is the place in the queue -- the page must tell
+    // "16 of 40 waiting" from "16 waiting".
+    auto deep                   = sample;
+    deep.stats.waiting_requests = 40;
+    deep.stats.queue_entries    = 0;
+    for (std::uint32_t i = 0; i < ninfer::RuntimeStats::kQueueReportCap; ++i) {
+        deep.stats.queue[deep.stats.queue_entries++] = ninfer::RuntimeStats::QueueEntry{
+            .request_id   = 100 + i,
+            .wait_seconds = 0.25 * (i + 1),
+        };
+    }
+    const Json backlog = Json::parse(make_stats_report(capacity, deep, unmonitored)).at("queue");
+    failures += check(
+        backlog.at("depth") == 40 &&
+            backlog.at("entries").size() == ninfer::RuntimeStats::kQueueReportCap &&
+            backlog.at("entries").back().at("request_id") ==
+                100 + ninfer::RuntimeStats::kQueueReportCap - 1 &&
+            backlog.at("entries").back().at("position") ==
+                ninfer::RuntimeStats::kQueueReportCap,
+        "a queue longer than the report cap lost its depth or its entry list grew past the cap");
 
 
     // The monitor's sections: what the last tick read from the devices and the host, the window the
@@ -246,7 +267,15 @@ int main() {
     finished.completion_tokens = 40;
     finished.first_token_milliseconds = 25.5;
     finished.finished_at       = 1002.0;
-    monitor.recent = {finished};
+    // A request that failed before the Engine measured anything: its record has no token counts.
+    RecentRequest unmeasured;
+    unmeasured.request_id  = 8;
+    unmeasured.protocol    = "anthropic_messages";
+    unmeasured.model       = "qwen3.8-27b";
+    unmeasured.outcome     = "failed";
+    unmeasured.finish      = "invalid_request";
+    unmeasured.finished_at = 1003.0;
+    monitor.recent         = {finished, unmeasured};
 
     const std::string monitored_text = make_stats_report(capacity, sample, monitor);
     const Json monitored             = Json::parse(monitored_text);
@@ -279,7 +308,7 @@ int main() {
                           monitored.at("history").at("gpu")[0].at("utilization_percent")[1].is_null() &&
                           monitored.at("history").at("gpu")[0].at("utilization_percent")[2] == 30.0,
                       "the per-device history series were not kept apart by index");
-    failures += check(monitored.at("requests").at("recent").size() == 1 &&
+    failures += check(monitored.at("requests").at("recent").size() == 2 &&
                           monitored.at("requests").at("recent")[0].at("request_id") == 7 &&
                           monitored.at("requests").at("recent")[0].at("outcome") == "done" &&
                           monitored.at("requests").at("recent")[0].at("finish") == "stop_token" &&
@@ -291,6 +320,22 @@ int main() {
         monitored.at("requests").at("recent")[0]
             .at("completion_tokens_per_second").is_null(),
         "a request with no measured total was given an invented rate");
+    // A measured request keeps its token counts; one the Engine never measured renders them as
+    // null. A zero there is a different claim: a request that cost nothing, a cache that missed.
+    failures += check(monitored.at("requests").at("recent")[0].at("prompt_tokens") == 120 &&
+                          monitored.at("requests").at("recent")[0].at("completion_tokens") == 40,
+                      "a finished request lost its token counts");
+    const Json& failed = monitored.at("requests").at("recent")[1];
+    failures += check(
+        failed.at("outcome") == "failed" && failed.at("prompt_tokens").is_null() &&
+            failed.at("completion_tokens").is_null() &&
+            failed.at("prefix_cache_hit_tokens").is_null() &&
+            failed.at("draft_tokens").is_null() &&
+            failed.at("draft_accepted_tokens").is_null() &&
+            failed.at("first_token_milliseconds").is_null() &&
+            failed.at("total_milliseconds").is_null() &&
+            failed.at("completion_tokens_per_second").is_null(),
+        "an unmeasured request was reported with a zero token count");
     // What a recent entry carries: an id, an outcome and measurements. The prompt, the response and
     // any other request text stay in the request log, so an entry that grew a text field would put
     // caller-supplied words where a metric is read -- hence the allowed names, not a field count.

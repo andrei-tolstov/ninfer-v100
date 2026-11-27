@@ -435,6 +435,8 @@ void HttpServer::record_request_failure(const RequestLogContext& context,
     // The protocol error type, not the message: what the client was told stays in the JSONL record,
     // and nothing a caller typed reaches a metric or the page.
     record.finish      = failure.error_type.empty() ? "error" : failure.error_type;
+    // Its token counts stay unset: nothing measured them, and the panel reads a null as
+    // "not measured" where it would read a zero as a request that cost nothing.
     record.finished_at = unix_seconds_now();
     record_recent_request(std::move(record));
 }
@@ -1174,7 +1176,10 @@ void HttpServer::handle_health(httplib::Response& res) const {
         }
     }
     res.status           = available ? 200 : 503;
+    // The model this process answers for -- the id /v1/load reports for it -- so a probe that reads
+    // one body knows what it says is healthy. A router serves several, so the field is empty there.
     res.set_content(nlohmann::json{{"status", available ? "ok" : "unavailable"},
+                                   {"model", public_model_id_},
                                    {"version", options_.build_version}}
                         .dump(),
                     "application/json");

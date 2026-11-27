@@ -81,14 +81,17 @@ struct RecentRequest {
     std::string model;
     std::string outcome; // "done" or "failed"
     std::string finish;  // the Engine's finish reason; empty for a failed request
-    std::uint64_t prompt_tokens     = 0;
-    std::uint64_t completion_tokens = 0;
+    // What the Engine measured for this request. A count it never reached -- a request that failed
+    // before the Engine ran, or a stage it never got to -- stays absent and renders as null, so the
+    // panel never plots an unmeasured request as one that cost nothing.
+    std::optional<std::uint64_t> prompt_tokens;
+    std::optional<std::uint64_t> completion_tokens;
     std::optional<double> first_token_milliseconds;
     std::optional<double> total_milliseconds;
     std::optional<double> completion_tokens_per_second;
-    std::uint64_t prefix_cache_hit_tokens = 0;
-    std::uint64_t draft_tokens            = 0;
-    std::uint64_t draft_accepted_tokens   = 0;
+    std::optional<std::uint64_t> prefix_cache_hit_tokens;
+    std::optional<std::uint64_t> draft_tokens;
+    std::optional<std::uint64_t> draft_accepted_tokens;
     double finished_at = 0.0; // unix seconds
 };
 

@@ -108,14 +108,14 @@ Json recent_requests_report(const std::vector<RecentRequest>& recent) {
                  {"model", request.model},
                  {"outcome", request.outcome},
                  {"finish", request.finish},
-                 {"prompt_tokens", request.prompt_tokens},
-                 {"completion_tokens", request.completion_tokens},
+                 {"prompt_tokens", optional_json(request.prompt_tokens)},
+                 {"completion_tokens", optional_json(request.completion_tokens)},
                  {"first_token_milliseconds", optional_json(request.first_token_milliseconds)},
                  {"total_milliseconds", optional_json(request.total_milliseconds)},
                  {"completion_tokens_per_second", optional_json(request.completion_tokens_per_second)},
-                 {"prefix_cache_hit_tokens", request.prefix_cache_hit_tokens},
-                 {"draft_tokens", request.draft_tokens},
-                 {"draft_accepted_tokens", request.draft_accepted_tokens},
+                 {"prefix_cache_hit_tokens", optional_json(request.prefix_cache_hit_tokens)},
+                 {"draft_tokens", optional_json(request.draft_tokens)},
+                 {"draft_accepted_tokens", optional_json(request.draft_accepted_tokens)},
                  {"finished_at", request.finished_at}});
     }
     return entries;

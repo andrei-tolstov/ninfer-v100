@@ -739,10 +739,28 @@ struct Gemma4Core::Impl {
         }
     }
 
+    // The waiting FIFO as the published gauges: its depth and the first
+    // RuntimeStats::kQueueReportCap requests in submission order, each with how long it has waited
+    // since submit. Callers hold queue_mutex (the FIFO) and stats_mutex (the published snapshot).
+    void publish_queue_locked() {
+        stats.waiting_requests = static_cast<std::uint32_t>(pending.size());
+        stats.queue_entries    = 0;
+        const Clock::time_point now = Clock::now();
+        for (const auto& request : pending) {
+            if (stats.queue_entries == RuntimeStats::kQueueReportCap) { break; }
+            stats.queue[stats.queue_entries++] = RuntimeStats::QueueEntry{
+                .request_id   = request->id,
+                .wait_seconds = seconds(request->submitted, now),
+            };
+        }
+    }
+
+    // The queue, from a submitting thread: the new request is listed before the worker's next
+    // publication, so a poll that sees a depth also sees who is in it.
     void publish_queue() {
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
-        stats.waiting_requests = static_cast<std::uint32_t>(pending.size());
+        publish_queue_locked();
     }
 
     void publish_stats() {
@@ -754,7 +772,7 @@ struct Gemma4Core::Impl {
         }
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
-        stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
+        publish_queue_locked();
         stats.running_requests      = running;
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;

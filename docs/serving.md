@@ -441,11 +441,11 @@ up. A router instead unloads the failed model once its requests are gone and rep
 
 | Method and path | Behavior |
 |---|---|
-| `GET /health` | process health and build version (see [Server version](#server-version)) |
+| `GET /health` | process health, the model the process answers for, and build version (see [Server version](#server-version)) |
 | `GET /v1/load` | serving capacity, current load, and monotonic token counters (see [Load](#load)) |
 | `GET /metrics` | Prometheus text with llama.cpp's `--metrics` series plus NInfer's (see [Metrics](#metrics)) |
 | `GET /stats` | the `/v1/load` snapshot plus the ingress peak and every Engine counter since startup (see [Stats](#stats)) |
-| `GET /monitor` | the monitor page, with its files at `/monitor/monitor.js` and `/monitor/monitor.css`; no API key, and it polls the keyless `/health` alongside the key-bearing `/stats` (see [Monitor](#monitor)) |
+| `GET /monitor` | the monitor page, with its files at `/monitor/monitor.js`, `/monitor/monitor.css` and the page icon `/monitor/favicon.svg`; no API key, and it polls the keyless `/health` alongside the key-bearing `/stats` (see [Monitor](#monitor)) |
 | `GET /slots` | per-cell occupancy of the private context cache (see [Slots](#slots)) |
 | `POST /slots/{id}?action=save\|restore\|erase` | save a retained session to a file, restore one, or evict one (see [Slots](#slots)) |
 | `GET /props` | llama.cpp-shaped server properties: default sampling, context, lanes, modalities (see [Props](#props)) |
@@ -526,10 +526,18 @@ public model id and `model_path` the artifact path the server was started with.
 ### Server version
 
 The running build is reported from one string, `<VERSION>+<build id>`: `ninfer-serve --version`
-and `ninfer --version` print it and exit without loading a model; `GET /health` returns it as
-`{"status": "ok", "version": "0.12.0-rtx3090+v0.12.0-rtx3090-57-ge1debb451"}`; every response,
-the `503` during model load and `401` failures included, carries it in an `X-NInfer-Version`
-header; and the startup log, the `server_start` record and `/props` `build_info` include it.
+and `ninfer --version` print it and exit without loading a model; `GET /health` returns it beside
+the model the process answers for:
+
+```json
+{"status": "ok", "model": "qwen3.8-27b", "version": "0.12.0-rtx3090+v0.12.0-rtx3090-57-ge1debb451"}
+```
+
+`model` is the public model id, the one `GET /v1/load` reports for that model; it is empty for a
+router, which answers for several models at once and for none by name (see
+[Several models (router)](#several-models-router)). Every response, the `503` during model load and
+the `401` failures included, carries the version in an `X-NInfer-Version` header; and the startup
+log, the `server_start` record and `/props` `build_info` include it.
 `VERSION` is the repository's file of that name. The build id is `git describe --always --tags` of
 the compiled tree with `-dirty` when its product sources differ from `HEAD`, or the
 `NINFER_BUILD_ID` environment variable of the build when it is set, as on rented build hosts that
@@ -633,10 +641,12 @@ the request log's `throughput` record (see [Structured request log](#structured-
 `tokens`, `throughput_tokens_per_second` averaged over the uptime, `scheduler`, `decode_batch`,
 `host_work` and the `context_cache` counters and gauges, and for Qwen3.8-Flash-Next the
 `ngram_table` reads (the block appears after the first row read) and, with host or disk experts,
-the `experts` counters. `queue` holds `depth`, the number of
-requests waiting for admission, and `entries`: the first 16 of them in submission order, each with
-its Engine `request_id`, `position` and `wait_seconds`, refreshed at least once a second while
-requests wait. It needs the API key like `/v1/load` and, like it, reads only published snapshots.
+the `experts` counters. `queue` holds `depth`, the number of requests waiting for admission, and
+`entries`: the first 16 of them in submission order, each with its Engine `request_id`, `position`
+(its place in the queue, so a `depth` above 16 says the list was cut) and `wait_seconds` since it
+was submitted. Every Engine core -- Qwen3.5, Qwen3.8-Flash-Next and Gemma 4 -- publishes them at
+each execution boundary and again when a request is submitted, so a poll that reports a waiting
+request names it too. It needs the API key like `/v1/load` and, like it, reads only published snapshots.
 Dashboards poll it, or the same route on `--stats-port`.
 
 Alongside them it carries what the machine itself reports, from the sampler described in
@@ -650,8 +660,11 @@ the host; `history` with the last 300 one-second samples as parallel arrays of t
 and a per-device `gpu` list matched by `index`); and `requests.recent`, the last 24 finished requests
 newest first, with their protocol, model, outcome and finish reason, token counts, first-token and
 total milliseconds and finish time. A reading the driver or procfs did not give is `null`, never a
-zero, and no prompt or response text is in any of it -- that stays the
-[request log](#structured-request-log)'s job.
+zero; the same holds for the token counts of a request that ended before the Engine measured them --
+a failed request renders `prompt_tokens`, `completion_tokens`, `prefix_cache_hit_tokens`,
+`draft_tokens` and `draft_accepted_tokens` as `null`, because `null` means "not measured" and a
+zero would say the request cost nothing and that the prefix cache missed. No prompt or response text
+is in any of it -- that stays the [request log](#structured-request-log)'s job.
 
 ### Model suspend
 
@@ -846,16 +859,17 @@ text.
 
 That snapshot is not a small document: on a server with one device whose history is full, `GET`
 `/stats` answers about 42 kB -- 42 351 B measured on a V100 with its history full, the 300 samples
-and 24 recent requests the caps allow -- Rendering that window for one device -- the same 300
+and 24 recent requests the caps allow, plus the 893 B the waiting-request window adds when all 16
+of its `entries` are listed -- rendering that window for one device -- the same 300
 samples and 24 requests -- fills about 25 kB with the history arrays the page plots and about 8 kB
 with the recent-request list, the rest being the server's own counters. The total was measured on
 the running server, so it follows how many recent requests that server holds and how long its
 numbers print. A scrape of `/metrics` carries the current readings and no history (about 13.4 KiB
 and under 0.1 ms to render for eight devices), so `/metrics` is the route for anything that polls
 on a schedule -- a Prometheus scrape, an alert rule -- while `/stats` is what the page reads once a
-second to draw a window it could not rebuild from samples it was not given. The page's own three
-files are compiled in and served as they are, with no compressed copy in the build: 53 541 B, of 38
-836 B of script, 7 759 B of style and 6 946 B of page. That is accepted on purpose -- one browser
+second to draw a window it could not rebuild from samples it was not given. The page's own four
+files are compiled in and served as they are, with no compressed copy in the build: 54 579 B, of
+39 766 B of script, 7 759 B of style, 6 755 B of page and 299 B of icon. That is accepted on purpose -- one browser
 opens one diagnostic once, and what repeats after it is the poll of the readings, not these files.
 
 ```bash
